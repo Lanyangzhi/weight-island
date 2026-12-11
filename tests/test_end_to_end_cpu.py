@@ -179,8 +179,8 @@ class TestEndToEndCPU(unittest.TestCase):
         finally:
             h2.remove()
 
-        self.assertLess(float((logits_full - logits_tail).abs().max()), 1e-5)
-        self.assertLess(float((delta_full.grad - delta_tail.grad).abs().max()), 1e-5)
+        self.assertLess(float((logits_full - logits_tail).detach().abs().max()), 1e-5)
+        self.assertLess(float((delta_full.grad - delta_tail.grad).detach().abs().max()), 1e-5)
 
     def test_streaming_covariance_exactness_and_disk_cache(self) -> None:
         torch = self._require_torch()
@@ -290,7 +290,7 @@ class TestEndToEndCPU(unittest.TestCase):
             self.assertTrue(torch.equal(island.target_module(1).weight.detach(), w_after_rome))
 
         # 2. Multi-island IslandMEMIT across layers (1, 2)
-        memit = IslandMEMIT(island, edit_layers=(1, 2), cov_corpus=corpus)
+        memit = IslandMEMIT(island, edit_layers=(1, 2), mom2_weight=1.0, cov_corpus=corpus)
         m_info = memit.edit_batch([spec1, spec2], steps=4, use_tail_cache=True)
         self.assertTrue(m_info["tail_cache"])
         self.assertEqual(m_info["edit_layers"], [1, 2])
