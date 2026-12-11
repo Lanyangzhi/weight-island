@@ -548,32 +548,58 @@ class AnchorWeld:
         if self.cache_dir is None:
             return None
         digest = hashlib.sha1(repr((payload, self.layer_idx, self.reg, self.neg_weight)).encode("utf-8")).hexdigest()[:16]
-        return self.cache_dir / f"{digest}.pt"
+        return self.cache_dir / f"{digest}.safetensors"
 
     def save_cache(self, path: Path, result: WeldResult, extra: dict | None = None) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "entities": result.entities,
-                "keys": result.keys,
-                "values": result.values,
-                "delta_w": result.delta_w,
-                "metrics": result.metrics,
-                "extra": extra or {},
-            },
-            path,
-        )
+        import json
+        from . import safetensors_io
+
+        tensors: dict[str, torch.Tensor] = {
+            "keys": result.keys.detach().cpu().float(),
+            "edited_weight": self.island.target_module(self.layer_idx).weight.detach().cpu().to(self.island.dtype),
+        }
+        if result.entities:
+            v_stack = torch.stack([result.values[e].detach().cpu().float() for e in result.entities], dim=0)
+            tensors["values"] = v_stack
+        meta = {
+            "format": "weight_island_weld_cache_v2",
+            "layer_idx": str(self.layer_idx),
+            "base_hash": self.island.base_weight_hash(self.layer_idx),
+            "entities": json.dumps(result.entities, ensure_ascii=False),
+            "metrics": json.dumps(result.metrics, ensure_ascii=False),
+            "extra": json.dumps(extra or {}, ensure_ascii=False),
+        }
+        safetensors_io.write_safetensors(path, tensors, metadata=meta)
 
     def load_cache(self, path: Path) -> tuple[WeldResult, dict] | None:
+        import json
+        from . import safetensors_io
+
         if not path.exists():
             return None
-        data = torch.load(path, map_location="cpu", weights_only=False)
-        self.island.apply_delta(data["delta_w"], layer_idx=self.layer_idx, reset_first=True)
+        tensors, meta = safetensors_io.read_all_tensors(path)
+        if meta.get("format") != "weight_island_weld_cache_v2":
+            return None
+        if meta.get("base_hash") and meta["base_hash"] != self.island.base_weight_hash(self.layer_idx):
+            return None
+
+        entities = json.loads(meta["entities"])
+        metrics = json.loads(meta["metrics"])
+        extra = json.loads(meta.get("extra", "{}"))
+        edited_w = tensors["edited_weight"]
+        mod = self.island.target_module(self.layer_idx)
+        with torch.no_grad():
+            mod.weight.copy_(edited_w.to(device=mod.weight.device, dtype=mod.weight.dtype))
+        delta_w = self.island.current_delta(self.layer_idx)
+        v_map = {}
+        if "values" in tensors:
+            v_stack = tensors["values"]
+            v_map = {e: v_stack[i].clone() for i, e in enumerate(entities)}
         res = WeldResult(
-            entities=data["entities"],
-            keys=data["keys"],
-            values=data["values"],
-            delta_w=data["delta_w"],
-            metrics=data["metrics"],
+            entities=entities,
+            keys=tensors["keys"],
+            values=v_map,
+            delta_w=delta_w,
+            metrics=metrics,
         )
-        return res, data.get("extra", {})
+        return res, extra

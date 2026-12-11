@@ -147,7 +147,7 @@ Controlled **small-sample** benchmark using `benchmarks/rome_memit_benchmark.py`
 
 *Honest caveats*:
 - **Sample size & scoring**: `n=18` (ROME) and `n=10` (MEMIT) with binary forced-choice scoring is a feasibility check, not a statistically large CounterFact benchmark.
-- **ROME locality (`LS = 0.44–0.50` on 2B in both `bf16` and `4-bit + Island`)**: Driven by the lightweight built-in 90-sentence (`1,270`-token) covariance + strong `cond <= 100` regularization rather than large-scale Wikipedia statistics. Supplying a larger `cov_corpus` is recommended for strict locality requirements.
+- **ROME locality (`LS = 0.44–0.50` on 2B in both `bf16` and `4-bit + Island`)**: The `v0.3.0` runs above used the lightweight 90-sentence (`1,270`-token) covariance + `cond <= 100`. Whether scaling to 50k–100k WikiText tokens with weaker ridge restores 2B single-layer ROME `LS` above `0.80` is an **untested hypothesis** — `v0.3.2` upgrades `estimate_covariance` to fixed-memory `O(d_inter^2)` streaming Cholesky with `.safetensors` disk caching and adds `benchmarks/cov_locality_sweep.py` to test this empirically.
 - **`1B` (NF4 round-trip)**: Under `ΔW ≈ 3.7–5.9%`, binary forced-choice metrics did not drop on `1B` (whereas an earlier unregularized `ΔW ≈ 12%` run saw ROME LS drop from `0.25` to `0.12`). We report `1B` neutrally as measured.
 
 ### Experiment 2 — 8 GiB Validation (`Qwen3.5-4B`, Full `bf16` OOMs on 8 GiB)

@@ -1,25 +1,27 @@
 # WeightIsland
 
+[![CI](https://github.com/Lanyangzhi/weight-island/actions/workflows/ci.yml/badge.svg)](https://github.com/Lanyangzhi/weight-island/actions/workflows/ci.yml)
+
 **面向消费级 8GB 显卡的混合精度（4-bit 底座 + `bf16` 孤岛）权重编辑工具包。**
 
 [English README](README.md) · [基准实测数据](docs/BENCHMARKS.md) · [常见排坑指南](docs/TROUBLESHOOTING.md)
 
 ---
 
-## 核心思路：混合精度底座与上层算法解耦（v0.3.1）
+## 核心思路：混合精度底座与上层算法解耦（v0.3.2）
 
 传统定位-编辑框架（ROME / MEMIT / EasyEdit）默认要求全精度 `bf16` 大显存；直接套在 4-bit `bitsandbytes` 量化模型上会因为压缩后的 `uint8` 权重不可原位修改而报错，而用 `llm_int8_skip_modules=["down_proj"]` 按模块名跳过又会把**全部 32 层 `down_proj` 一次性解除量化**（4B 多吃约 1.5 GB 显存）。
 
-**WeightIsland (v0.3.1)** 采用 **混合精度孤岛底座**——冻结主体保持 4-bit NF4，仅将要编辑的 **1～5 层 `mlp.down_proj`** 替换为原生 `bf16`（并非直接修改量化比特），并与上层编辑算法解耦：
+**WeightIsland (v0.3.2)** 采用 **混合精度孤岛底座**——冻结主体保持 4-bit NF4，仅将要编辑的 **1～5 层 `mlp.down_proj`** 替换为原生 `bf16`（并非直接修改量化比特），并与上层编辑算法解耦：
 
 ### 第一层：可复用混合精度编辑底座
-1. **`PrecisionIsland`（4-bit NF4 冻结底座 + 1～N 层 `bf16` 可写孤岛）**：仅在目标 1～5 层保持原生 `bf16`（4B 每层约 47 MB），保留不可变 CPU 快照 `W_base` 支持零漂移回滚，并提供 **`save_patch(path)` / `load_patch(path)`** 将改完的孤岛 `ΔW` 持久化为轻量 `.pt` 补丁，下次加载 4-bit 模型即可秒级挂回，无需重做全模型量化。
+1. **`PrecisionIsland`（4-bit NF4 冻结底座 + 1～N 层 `bf16` 可写孤岛）**：仅在目标 1～5 层保持原生 `bf16`（4B 每层约 47 MB），保留不可变 CPU 快照 `W_base` 支持零漂移回滚，并提供**零 pickle `.safetensors` 格式的 `save_patch(path)` / `load_patch(path)`**——直接保存精确编辑后的 `bf16` 权重（无二次舍入，逐位 `0.0` 还原），并附带每层原始基座权重的 SHA-256 校验，防止误载到不同基座模型。
 2. **`TailCacheRunner`（模型无关前缀缓存半程引擎）**：通过 `register_forward_pre_hook(..., with_kwargs=True)` 一次性捕获冻结前段 `0..layer_idx-1` 的输出及混合架构 mask / RoPE，优化循环内仅重放 `layers[layer_idx:] → norm → lm_head`，数值误差 **`0.000e+00`**（`cos = 1.000000`）；若回退至全前向会显式发出 `RuntimeWarning`。
-3. **`safetensors_io`（纯字节分片读取器）**：在 `bitsandbytes` 初始化前安全直读 `bf16` 张量与词表行，避开 Windows 下 `safetensors>=0.8` 对 >4GB 分片的原生崩溃。
+3. **`safetensors_io`（纯字节分片读写器）**：在 `bitsandbytes` 初始化前安全直读 `bf16` 张量与词表行（避开 Windows 下 `safetensors>=0.8` 对 >4GB 分片的原生崩溃），并负责无 pickle 的补丁与协方差磁盘缓存写入。
 
 ### 第二层：可插拔上层编辑器
-- **`IslandROME` 与 `IslandMEMIT`**：原生承载经典单层 ROME 与 5 层批量 MEMIT，内置精确 **Woodbury** 低秩协方差求逆（`cond(C + λI) <= 100`）、标准 KL 本质分布保持项（`λ_KL = 0.0625`）并直连 `TailCacheRunner`。
-- **`AnchorWeld`**：免协方差预统计的岭回归建键 + 后半程自回归短句求解器，支持写入**任意中文/英文自然语言短句**。
+- **`IslandROME` 与 `IslandMEMIT`**：原生承载经典单层 ROME 与 5 层批量 MEMIT，内置**定长内存流式 Cholesky 协方差求解器**（在 CPU 上以 `O(d_inter^2)` 固定内存流式累加 `C += X^T X`，4B 无论统计 1k 还是 100k+ token 均只占约 0.68 GB 内存，并支持 `.safetensors` 磁盘缓存）、标准 KL 本质分布保持项（`λ_KL = 0.0625`）并直连 `TailCacheRunner`。
+- **`AnchorWeld`**：免协方差预统计的岭回归建键 + 后半程自回归短句求解器，支持写入**任意中文/英文自然语言短句**，并内置无 pickle `.safetensors` 焊接缓存。
 - **`ResetWindow` 与 `GateBridge`**：定长基底重置槽位表 + 激活阈值门控，支持同尾字实体共存（`王妈 / 李妈 / 刘妈`）与陌生对照（`陈妈`）零串台隔离。
 - **`GlobalPriorShift`**：零反向传播的秩-1 类别声望/态度先验偏移，带 PPL 门禁且支持上方叠加个体特例覆盖。
 
@@ -41,8 +43,8 @@
 
 **重要说明与局限（诚实标注）**：
 - 上表属于**小样本二选一可行性验证**（ROME `n=18`、MEMIT `n=10`），不构成完整 CounterFact 大样本统计证明。
-- **为什么 2B 单层 ROME 的 `LS` 只有 `0.44–0.50`（连全 `bf16` 基线也是如此）？** 为了开箱秒跑，内置协方差默认只用了 ~90 句中性英文（`1,270` token）并加了较强正则（`cond <= 100`），远小于原版 ROME 的大规模 Wikipedia 统计。若对局部性要求严格，请传入更大的 WikiText 语料到 `IslandROME(..., cov_corpus=...)` 并扩大评测集。
-- 在 4B 上，单张 8GB 显卡仅用 **4.31 GB** 显存即可 55 秒完成 5 层 10 条事实批量 MEMIT（`ES=1.00 / PG=0.90 / LS=0.90`，PPL `-0.33%`），且改动可通过 `island.save_patch("edit.pt")` / `island.load_patch("edit.pt")` 持久化保存和热重载。
+- **为什么 2B 单层 ROME 的 `LS` 只有 `0.44–0.50`（连全 `bf16` 基线也是如此）？** 上表使用的是默认 90 句小语料（`1,270` token）加较强正则（`cond <= 100`）。**“换用 5 万～10 万 token WikiText 并放宽正则能否把 2B 单层 ROME 的 `LS` 拉回 0.8 以上”目前仍是待验证假设**——`v0.3.2` 已将旧版 `O(T^2)` Woodbury 替换为定长内存流式 Cholesky 协方差，并新增 `benchmarks/cov_locality_sweep.py` 供直接实测。
+- 在 4B 上，单张 8GB 显卡仅用 **4.31 GB** 显存即可 55 秒完成 5 层 10 条事实批量 MEMIT（`ES=1.00 / PG=0.90 / LS=0.90`，PPL `-0.33%`），且改动可通过 `island.save_patch("edit.safetensors")` / `island.load_patch("edit.safetensors")` 无损保存和校验热重载。
 
 ---
 
@@ -76,10 +78,18 @@ cd weight-island
 pip install -e ".[quant]"
 ```
 
-### 1. 在 8GB 显卡上跑经典 ROME 与 5 层 MEMIT
+### 1. 在 8GB 显卡上跑经典 ROME、5 层 MEMIT 与流式协方差扫参
 
 ```bash
 python -m benchmarks.rome_memit_benchmark --model-4b /path/to/Qwen3.5-4B --out runs/rome_memit_4b.json
+
+# 实测大语料流式协方差 + 放宽正则对单层 ROME 局部性（LS）的影响
+python -m benchmarks.cov_locality_sweep \
+    --model-dir /path/to/Qwen3.5-2B \
+    --corpus-file /path/to/wikitext.txt \
+    --token-budgets 1500,10000,50000 \
+    --configs 0.5:100,0.05:1000,0.01:5000 \
+    --out runs/cov_locality_sweep_2b.json
 ```
 
 ### 2. 最小自然语言事实写入示例
@@ -104,9 +114,10 @@ python examples/rpg_npc_demo.py --model-dir /path/to/Qwen3.5-4B --chat
 python examples/global_prior_shift_demo.py --model-dir /path/to/Qwen3.5-4B
 ```
 
-### 5. 硬件预检与容量/子空间基准
+### 5. CPU 端到端测试、硬件预检与容量/子空间基准
 
 ```bash
+pytest -v
 python benchmarks/hw_check.py
 python -m benchmarks.capacity_sweep --model-dir /path/to/Qwen3.5-2B --ks 8,16,32,64 --bf16
 python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B --bf16
@@ -118,7 +129,7 @@ python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B --bf16
 
 本项目为 **Auto Research** 项目，主要贡献者如下：
 
-- **Gemini 4 Argon & Neon** — 架构设计、算法审计、多岛/TailCache/Woodbury 重构与文档编写
+- **Gemini 4 Argon & Neon** — 架构设计、算法审计、多岛/TailCache/流式 Cholesky 重构与文档编写
 - **GPT 6.2 Astra (family)** — 岭回归建键与权重空间写入方法设计、缩放规律探针
 - **DeepSeek v4.1 Flash** — 本地 GPU 工程实现、Windows / ROCm 排坑、独立代码审计与全量基准实测
 

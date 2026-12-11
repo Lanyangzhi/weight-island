@@ -75,27 +75,25 @@ class TestOptionalTorchAndIO(unittest.TestCase):
             supervised = [(row_ids[j], row_lbl[j]) for j in range(keep) if row_lbl[j] != -100]
             self.assertEqual([y for _, y in supervised], t_ids)
 
-        # Verify exact Woodbury covariance inversion & MEMIT damped solve against direct matrix inverse
+        # Verify exact Cholesky covariance inversion & MEMIT damped solve against direct matrix inverse
         torch.manual_seed(0)
         t_tok, d_inter, n_ed = 24, 64, 5
         x = torch.randn(t_tok, d_inter, dtype=torch.float64)
-        a_mat = x / (t_tok ** 0.5)
-        lam = 0.75
-        gram_chol = torch.linalg.cholesky(a_mat @ a_mat.T + lam * torch.eye(t_tok, dtype=torch.float64))
-        cov = CovarianceStats(layer_idx=0, a_mat=a_mat, gram_chol=gram_chol, lam=lam, n_tokens=t_tok, max_eig=1.0, cond_est=2.0)
+        c_raw = (x.T @ x) / float(t_tok)
+        cov = CovarianceStats.from_covariance(c_raw, layer_idx=0, n_tokens=t_tok, ridge_scale=0.5, max_cond=100.0)
 
-        c_full = a_mat.T @ a_mat + lam * torch.eye(d_inter, dtype=torch.float64)
+        c_full = c_raw + cov.lam * torch.eye(d_inter, dtype=torch.float64)
         k_mat = torch.randn(d_inter, n_ed, dtype=torch.float64)
-        u_wood = cov.solve_inv(k_mat)
+        u_chol = cov.solve_inv(k_mat)
         u_exact = torch.linalg.solve(c_full, k_mat)
-        self.assertLess(float((u_wood - u_exact).abs().max()), 1e-10)
+        self.assertLess(float((u_chol - u_exact).abs().max()), 1e-10)
 
         mom2 = 50.0
         u_m = cov.solve_inv(k_mat) / mom2
         inner_n = torch.eye(n_ed, dtype=torch.float64) + k_mat.T @ u_m
-        right_wood = torch.linalg.solve(inner_n.T, u_m.T).T
+        right_chol = torch.linalg.solve(inner_n.T, u_m.T).T
         right_exact = torch.linalg.solve(mom2 * c_full + k_mat @ k_mat.T, k_mat)
-        self.assertLess(float((right_wood - right_exact).abs().max()), 1e-10)
+        self.assertLess(float((right_chol - right_exact).abs().max()), 1e-10)
 
         # Regression test: capture_subject_key_and_out when capture_layer_residual == layer_idx
         from weight_island.rome_memit import capture_subject_key_and_out
@@ -154,7 +152,7 @@ class TestOptionalTorchAndIO(unittest.TestCase):
         self.assertEqual(tuple(k_m.shape), (4,))
         self.assertEqual(tuple(h_m.shape), (4,))
 
-        # Safetensors binary round-trip test
+        # Safetensors binary round-trip test (including write_safetensors + bf16 + f64)
         import numpy as np
 
         arr = np.arange(12, dtype=np.float32).reshape(3, 4)
@@ -172,27 +170,51 @@ class TestOptionalTorchAndIO(unittest.TestCase):
             rows = safetensors_io.read_rows(p, "w", [2, 0])
             self.assertEqual(rows.tolist(), [arr[2].tolist(), arr[0].tolist()])
 
-            # PrecisionIsland save_patch / load_patch round-trip test
+            bf16_t = torch.randn(3, 4, dtype=torch.bfloat16)
+            f64_t = torch.randn(2, 2, dtype=torch.float64)
+            p2 = safetensors_io.write_safetensors(
+                Path(td) / "rt.safetensors",
+                {"bf": bf16_t, "f64": f64_t},
+                metadata={"tag": "ok"},
+            )
+            loaded_t, loaded_m = safetensors_io.read_all_tensors(p2)
+            self.assertTrue(torch.equal(loaded_t["bf"], bf16_t))
+            self.assertTrue(torch.equal(loaded_t["f64"], f64_t))
+            self.assertEqual(loaded_m["tag"], "ok")
+
+            # PrecisionIsland lossless .safetensors save_patch / load_patch + base-hash rejection test
             from weight_island.island import PrecisionIsland
 
             class TinyModel(torch.nn.Module):
-                def __init__(self):
+                def __init__(self, seed: int):
                     super().__init__()
+                    torch.manual_seed(seed)
                     self.layers = torch.nn.ModuleList([torch.nn.Module()])
                     self.layers[0].mlp = torch.nn.Module()
                     self.layers[0].mlp.down_proj = torch.nn.Linear(4, 3, bias=False, dtype=torch.bfloat16)
 
-            tm = TinyModel()
+            tm = TinyModel(seed=1)
             isl = PrecisionIsland(tm, tok, device="cpu", dtype=torch.bfloat16, island_layers=(0,), quantized=False)
             delta = torch.full((3, 4), 0.25, dtype=torch.float32)
             isl.apply_delta(delta, layer_idx=0, reset_first=True)
-            patch_file = Path(td) / "edit_patch.pt"
+            w_edited = isl.target_module(0).weight.detach().clone()
+
+            patch_file = Path(td) / "edit_patch.safetensors"
             isl.save_patch(patch_file, metadata={"editor": "test"})
             isl.reset_all_islands()
             self.assertLess(float(isl.current_delta(0).abs().max()), 1e-6)
+
             loaded = isl.load_patch(patch_file)
             self.assertEqual(loaded["metadata"]["editor"], "test")
-            self.assertLess(float((isl.current_delta(0).float() - delta).abs().max()), 1e-2)
+            # Bit-for-bit exact restoration (0.0 diff, zero bf16 double-rounding)
+            self.assertTrue(torch.equal(isl.target_module(0).weight.detach(), w_edited))
+
+            # Loading onto a mismatched base model must fail when verify_base=True
+            other_isl = PrecisionIsland(
+                TinyModel(seed=2), tok, device="cpu", dtype=torch.bfloat16, island_layers=(0,), quantized=False
+            )
+            with self.assertRaises(ValueError):
+                other_isl.load_patch(patch_file, verify_base=True)
 
 
 if __name__ == "__main__":

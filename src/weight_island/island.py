@@ -181,48 +181,89 @@ class PrecisionIsland:
         mod = self.layers[idx].mlp.down_proj
         return (mod.weight.detach().float().cpu() - self.snapshots[idx].float()).to(torch.bfloat16)
 
+    def base_weight_hash(self, layer_idx: int | None = None) -> str:
+        """Return a deterministic SHA-256 digest of the unmodified base snapshot for ``layer_idx``."""
+        idx = self.default_layer if layer_idx is None else layer_idx
+        if idx not in self.snapshots:
+            raise KeyError(f"No base snapshot recorded for layer {idx}")
+        return safetensors_io.tensor_sha256(self.snapshots[idx].to(self.dtype))
+
     def save_patch(
         self,
         path: str | Path,
         layer_indices: Sequence[int] | None = None,
         metadata: dict | None = None,
     ) -> Path:
-        """Persist current island ``bf16`` deltas ``W_current - W_base`` to a compact ``.pt`` file.
+        """Persist edited island weights losslessly as a safe ``.safetensors`` file (zero pickle).
 
-        Works identically for edits produced by AnchorWeld, IslandROME, IslandMEMIT, or
-        GlobalPriorShift without requiring re-quantization of the full model.
+        Stores the exact edited ``bf16`` island weight matrices (guaranteeing bit-for-bit
+        ``0.0`` restoration with no double-rounding) together with per-layer base-weight
+        SHA-256 digests and optional model identifier metadata to reject mismatched models.
         """
+        import json
+
         out_path = Path(path)
         targets = tuple(self.island_layers if layer_indices is None else layer_indices)
-        deltas = {int(idx): self.current_delta(idx) for idx in targets}
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "format": "weight_island_patch_v1",
-                "island_layers": list(targets),
-                "deltas": deltas,
-                "metadata": dict(metadata) if metadata else {},
-            },
-            out_path,
-        )
-        return out_path
+        tensors: dict[str, torch.Tensor] = {}
+        base_hashes: dict[str, str] = {}
+        for idx in targets:
+            mod = self.layers[idx].mlp.down_proj
+            tensors[f"layer.{idx}.weight"] = mod.weight.detach().cpu().to(self.dtype)
+            base_hashes[str(idx)] = self.base_weight_hash(idx)
 
-    def load_patch(self, path: str | Path, reset_first: bool = True) -> dict:
-        """Load a saved ``.pt`` island patch and apply its deltas onto mounted ``bf16`` islands."""
-        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
-        deltas: dict[int, torch.Tensor] = payload["deltas"]
+        meta_str: dict[str, str] = {
+            "format": "weight_island_patch_v2",
+            "model_name": self.model_dir.name if self.model_dir is not None else "",
+            "island_layers": json.dumps(list(targets)),
+            "base_hashes": json.dumps(base_hashes, sort_keys=True),
+            "user_metadata": json.dumps(dict(metadata) if metadata else {}, ensure_ascii=False),
+        }
+        return safetensors_io.write_safetensors(out_path, tensors, metadata=meta_str)
+
+    def load_patch(self, path: str | Path, verify_base: bool = True) -> dict:
+        """Load a ``.safetensors`` island patch and restore exact edited ``bf16`` weights (zero pickle).
+
+        Raises:
+            KeyError: If the patch targets a layer not currently mounted as a ``bf16`` island.
+            ValueError: If ``verify_base=True`` and any layer's unmodified base weight hash
+                does not match the model the patch was created for.
+        """
+        import json
+
+        tensors, meta = safetensors_io.read_all_tensors(path)
+        if meta.get("format") != "weight_island_patch_v2":
+            raise ValueError(f"Unsupported patch format: {meta.get('format')!r}")
+
+        base_hashes: dict[str, str] = json.loads(meta.get("base_hashes", "{}"))
         applied: dict[int, float] = {}
-        for idx, delta_w in deltas.items():
-            idx_int = int(idx)
-            if idx_int not in self.snapshots:
+        for key, edited_w in tensors.items():
+            if not (key.startswith("layer.") and key.endswith(".weight")):
+                continue
+            idx = int(key.split(".")[1])
+            if idx not in self.snapshots:
                 raise KeyError(
-                    f"Patch targets layer {idx_int}, which is not mounted as a bf16 island "
+                    f"Patch targets layer {idx}, which is not mounted as a bf16 island "
                     f"(mounted: {sorted(self.snapshots.keys())})."
                 )
-            applied[idx_int] = self.apply_delta(delta_w, layer_idx=idx_int, reset_first=reset_first)
+            if verify_base and str(idx) in base_hashes:
+                actual_hash = self.base_weight_hash(idx)
+                if actual_hash != base_hashes[str(idx)]:
+                    raise ValueError(
+                        f"Base weight hash mismatch for layer {idx}: patch expects "
+                        f"{base_hashes[str(idx)][:12]} (model={meta.get('model_name', '')!r}), "
+                        f"current model has {actual_hash[:12]}."
+                    )
+            mod = self.layers[idx].mlp.down_proj
+            with torch.no_grad():
+                mod.weight.copy_(edited_w.to(device=mod.weight.device, dtype=mod.weight.dtype))
+            base = self.snapshots[idx].float()
+            cur = mod.weight.detach().float().cpu()
+            applied[idx] = round(float((cur - base).norm() / base.norm().clamp_min(1e-8) * 100.0), 3)
+
         return {
             "applied_rel_norm_pct": applied,
-            "metadata": payload.get("metadata", {}),
+            "model_name": meta.get("model_name", ""),
+            "metadata": json.loads(meta.get("user_metadata", "{}")),
         }
 
     @torch.inference_mode()

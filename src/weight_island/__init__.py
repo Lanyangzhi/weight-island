@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "safetensors_io": (".safetensors_io", None),

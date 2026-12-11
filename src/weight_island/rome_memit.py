@@ -5,24 +5,30 @@ Runs standard single-layer ROME (Meng et al., 2022) and multi-layer batch MEMIT
 ``PrecisionIsland`` layers, accelerated by the model-agnostic ``TailCacheRunner``.
 
 Key numerical design choices:
-  1. **Woodbury low-rank covariance solver**: Estimates ``C = (1/T) X^T X`` from a
-     diverse neutral corpus (~1,500+ tokens via early-stop) and caps the effective
-     condition number via eigenvalue-aware ridge regularization ``cond(C + λI) <= max_cond``,
-     avoiding 50,000x null-space amplification and reducing inversion cost from
-     ``O(d_inter^3)`` to ``O(T^3)``.
+  1. **Streaming fixed-memory covariance solver**: Accumulates
+     ``C = (1/T) X^T X`` on CPU in ``float64`` via buffered ``C.addmm_(Xb.T, Xb)``
+     so memory stays fixed at ``O(d_inter^2)`` (~0.68 GB for a 4B model with
+     ``d_inter=9216``) whether the corpus has 1,000 or 100,000+ tokens. Estimates
+     the leading eigenvalue with deterministic power iteration, applies
+     eigenvalue-aware ridge regularization ``cond(C + λI) <= max_cond``, factors
+     once with Cholesky, and optionally caches raw ``C`` to disk as a zero-pickle
+     ``.safetensors`` file keyed by ``(model_sig, layer_idx, corpus_hash)``.
   2. **KL essence preservation**: Includes the standard ROME/MEMIT KL divergence term on
      ``"{subject} is a"`` during ``v*`` / ``z*`` optimization to protect locality (LS).
   3. **Tail-Cache acceleration**: Optimizes ``delta`` through ``layers[layer_idx:]`` only.
 """
 from __future__ import annotations
 
+import hashlib
 import time
-from dataclasses import dataclass, field
-from typing import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from . import safetensors_io
 from .anchor_weld import find_entity_token_pos
 from .island import PrecisionIsland
 from .tail_cache import TailCacheRunner, _StopForward
@@ -35,7 +41,9 @@ DEFAULT_PREFIXES: tuple[str, ...] = (
     "Everyone knows that ",
 )
 
-# Diverse neutral English prose (~1,600+ tokens) for well-conditioned covariance C = (1/T) X^T X.
+# Diverse neutral English prose (~1,600+ tokens) for quick smoke covariance estimation.
+# For serious locality experiments, pass a large WikiText / Wikipedia text stream with
+# max_tokens=50_000..100_000 and cov_cache_dir set so C is computed once per layer.
 NEUTRAL_COV_CORPUS: tuple[str, ...] = (
     "The baker brushed flour off the wooden counter before sunrise.",
     "Two bicycles were parked beside the brick library near the square.",
@@ -143,87 +151,242 @@ class EditSpec:
     locality_target: str = ""
 
 
+def _estimate_max_eig(cov: torch.Tensor, iters: int = 25) -> float:
+    """Deterministic power iteration for the largest eigenvalue of a PSD matrix."""
+    d = int(cov.shape[0])
+    v = torch.linspace(1.0, 2.0, d, dtype=torch.float64)
+    v = v / v.norm().clamp_min(1e-12)
+    for _ in range(iters):
+        w = cov @ v
+        nrm = float(w.norm().item())
+        if nrm < 1e-15:
+            return 1e-12
+        v = w / nrm
+    eig = float((v @ (cov @ v)).item())
+    return max(eig, 1e-12)
+
+
 @dataclass
 class CovarianceStats:
-    """Compact Woodbury representation of ``C_reg = (1/T) X^T X + lam * I``."""
+    """Cholesky representation of ``C_reg = (1/T) X^T X + lam * I`` in fixed ``O(d_inter^2)`` memory."""
 
     layer_idx: int
-    a_mat: torch.Tensor        # [T, d_inter] = X / sqrt(T), float64 on CPU
-    gram_chol: torch.Tensor    # Cholesky factor of (A A^T + lam I_T), [T, T], float64 on CPU
+    chol: torch.Tensor         # Lower-triangular Cholesky factor of (C + lam I), [d_inter, d_inter], float64 on CPU
     lam: float
     n_tokens: int
     max_eig: float
     cond_est: float
+    cache_hit: bool = False
 
     def solve_inv(self, rhs: torch.Tensor) -> torch.Tensor:
-        """Compute exact ``(C + lam I)^{-1} @ rhs`` via Woodbury in ``float64``.
+        """Compute exact ``(C + lam I)^{-1} @ rhs`` via Cholesky solve in ``float64``.
 
         Args:
             rhs: Tensor of shape ``[d_inter]`` or ``[d_inter, k]``.
         """
         squeeze = rhs.ndim == 1
         b = rhs.double().cpu().unsqueeze(1) if squeeze else rhs.double().cpu()
-        # (A^T A + lam I)^{-1} B = (1/lam) * (B - A^T (A A^T + lam I)^{-1} (A B))
-        ab = self.a_mat @ b                                        # [T, k]
-        solved = torch.cholesky_solve(ab, self.gram_chol)          # [T, k]
-        out = (b - self.a_mat.T @ solved) / self.lam               # [d_inter, k]
+        out = torch.cholesky_solve(b, self.chol)
         return out.squeeze(1) if squeeze else out
+
+    @classmethod
+    def from_covariance(
+        cls,
+        cov: torch.Tensor,
+        layer_idx: int,
+        n_tokens: int,
+        ridge_scale: float = 0.5,
+        max_cond: float = 100.0,
+        max_eig: float | None = None,
+        cache_hit: bool = False,
+    ) -> "CovarianceStats":
+        """Build a regularized Cholesky solver from an unregularized ``C = (1/T) X^T X`` matrix."""
+        c64 = cov.detach().cpu().double()
+        c64 = 0.5 * (c64 + c64.T)
+        mean_diag = float(c64.diagonal().mean().item())
+        eig_max = _estimate_max_eig(c64) if max_eig is None else max(float(max_eig), 1e-12)
+
+        lam_from_diag = ridge_scale * mean_diag
+        lam_from_cond = eig_max / max(2.0, float(max_cond) - 1.0)
+        lam = max(lam_from_diag, lam_from_cond, 1e-6)
+        cond_est = (eig_max + lam) / lam
+
+        # Add ridge in-place on a copy to avoid mutating caller's matrix
+        c_reg = c64.clone()
+        c_reg.diagonal().add_(lam)
+        chol = torch.linalg.cholesky(c_reg)
+        return cls(
+            layer_idx=layer_idx,
+            chol=chol,
+            lam=lam,
+            n_tokens=int(n_tokens),
+            max_eig=eig_max,
+            cond_est=round(cond_est, 2),
+            cache_hit=cache_hit,
+        )
+
+
+def _hash_corpus_key(corpus: Iterable[str], corpus_id: str | None) -> str | None:
+    """Compute a stable SHA-256 fingerprint for cache lookup when possible."""
+    if corpus_id is not None:
+        return hashlib.sha256(corpus_id.encode("utf-8")).hexdigest()
+    if isinstance(corpus, Sequence) and not isinstance(corpus, (str, bytes)):
+        h = hashlib.sha256()
+        h.update(f"len={len(corpus)}:".encode("utf-8"))
+        for item in corpus:
+            h.update(item.encode("utf-8"))
+            h.update(b"\x00")
+        return h.hexdigest()
+    return None
+
+
+def _cov_cache_path(
+    cache_dir: str | Path,
+    model_sig: str,
+    layer_idx: int,
+    corpus_hash: str,
+    max_tokens: int | None,
+) -> Path:
+    tok_tag = f"T{max_tokens}" if max_tokens is not None else "Tall"
+    return Path(cache_dir) / f"cov_L{layer_idx}_{model_sig[:12]}_{corpus_hash[:12]}_{tok_tag}.safetensors"
 
 
 def estimate_covariance(
     island: PrecisionIsland,
     layer_idx: int,
-    corpus: Sequence[str] = NEUTRAL_COV_CORPUS,
+    corpus: Iterable[str] = NEUTRAL_COV_CORPUS,
     ridge_scale: float = 0.5,
     max_cond: float = 100.0,
+    max_tokens: int | None = None,
+    max_seq_len: int = 256,
+    flush_tokens: int = 1024,
+    cache_dir: str | Path | None = None,
+    corpus_id: str | None = None,
 ) -> CovarianceStats:
-    """Capture neutral ``down_proj`` inputs with early-stop and build a well-conditioned Woodbury solver."""
+    """Stream neutral ``down_proj`` inputs in fixed ``O(d_inter^2)`` memory and build a Cholesky solver.
+
+    Supports arbitrarily large corpora (e.g. 50k–100k+ WikiText tokens) without storing
+    per-token activations in RAM. When ``cache_dir`` is provided and ``corpus`` is a
+    sequence (or ``corpus_id`` is specified), the unregularized normalized covariance ``C``
+    is persisted as a zero-pickle ``.safetensors`` file so changing ``ridge_scale`` or
+    ``max_cond`` reuses ``C`` immediately without re-running the model.
+    """
     mod = island.target_module(layer_idx)
+    d_inter = int(mod.in_features)
+    model_name = island.model_dir.name if getattr(island, "model_dir", None) is not None else ""
+    base_hash = island.base_weight_hash(layer_idx) if hasattr(island, "base_weight_hash") else ""
+    model_sig = hashlib.sha256(
+        f"{model_name}:{len(island.layers)}:{d_inter}:{base_hash}".encode("utf-8")
+    ).hexdigest()
+
+    corpus_hash = _hash_corpus_key(corpus, corpus_id) if cache_dir is not None else None
+    cache_file: Path | None = None
+    if cache_dir is not None and corpus_hash is not None:
+        cache_file = _cov_cache_path(cache_dir, model_sig, layer_idx, corpus_hash, max_tokens)
+        if cache_file.exists():
+            tensors, meta = safetensors_io.read_all_tensors(cache_file)
+            if (
+                meta.get("format") == "weight_island_cov_v1"
+                and meta.get("model_sig") == model_sig
+                and int(meta.get("layer_idx", -1)) == int(layer_idx)
+                and "cov" in tensors
+            ):
+                return CovarianceStats.from_covariance(
+                    tensors["cov"],
+                    layer_idx=layer_idx,
+                    n_tokens=int(meta["n_tokens"]),
+                    ridge_scale=ridge_scale,
+                    max_cond=max_cond,
+                    max_eig=float(meta["max_eig"]) if "max_eig" in meta else None,
+                    cache_hit=True,
+                )
+
+    cov_sum = torch.zeros((d_inter, d_inter), dtype=torch.float64)
     buf: list[torch.Tensor] = []
+    buffered = 0
+    n_tokens = 0
+
+    def _flush() -> None:
+        nonlocal buffered, n_tokens
+        if not buf:
+            return
+        xb = torch.cat(buf, dim=0).double()
+        cov_sum.addmm_(xb.T, xb)
+        n_tokens += int(xb.shape[0])
+        buf.clear()
+        buffered = 0
 
     def grab(_m, inp, _out):
-        buf.append(inp[0].detach()[0].float().cpu())
+        nonlocal buffered
+        x = inp[0].detach().reshape(-1, d_inter).float().cpu()
+        if max_tokens is not None:
+            remaining = max_tokens - (n_tokens + buffered)
+            if remaining <= 0:
+                raise _StopForward()
+            if x.shape[0] > remaining:
+                x = x[:remaining]
+        if x.shape[0] > 0:
+            buf.append(x)
+            buffered += int(x.shape[0])
         raise _StopForward()
 
     hook = mod.register_forward_hook(grab)
     try:
         with torch.no_grad():
-            for sent in corpus:
-                ids = island.tok(sent, return_tensors="pt", add_special_tokens=False).input_ids
-                try:
-                    island.model(input_ids=ids.to(island.device), logits_to_keep=1, use_cache=False)
-                except _StopForward:
-                    pass
+            for text in corpus:
+                if max_tokens is not None and (n_tokens + buffered) >= max_tokens:
+                    break
+                if not text or not text.strip():
+                    continue
+                ids = island.tok(text, return_tensors="pt", add_special_tokens=False).input_ids
+                seq_len = int(ids.shape[1])
+                if seq_len == 0:
+                    continue
+                for start in range(0, seq_len, max_seq_len):
+                    if max_tokens is not None and (n_tokens + buffered) >= max_tokens:
+                        break
+                    chunk_ids = ids[:, start : start + max_seq_len]
+                    try:
+                        island.model(input_ids=chunk_ids.to(island.device), logits_to_keep=1, use_cache=False)
+                    except _StopForward:
+                        pass
+                    if buffered >= flush_tokens:
+                        _flush()
+            _flush()
     finally:
         hook.remove()
 
-    x = torch.cat(buf, dim=0).double()                    # [T, d_inter]
-    n_tokens = int(x.shape[0])
-    d_inter = int(x.shape[1])
-    a_mat = x / (n_tokens ** 0.5)                         # C = A^T A
-    gram = a_mat @ a_mat.T                                # [T, T]
+    if n_tokens == 0:
+        raise ValueError("Covariance corpus produced zero tokens")
 
-    mean_diag = float(gram.trace().item()) / d_inter
-    eigs = torch.linalg.eigvalsh(gram)
-    max_eig = float(eigs[-1].clamp_min(1e-12).item())
+    cov_sum.div_(float(n_tokens))
+    max_eig = _estimate_max_eig(cov_sum)
 
-    # Guarantee cond(C + lam I) <= max_cond while preserving strong suppression of top neutral modes.
-    lam_from_diag = ridge_scale * mean_diag
-    lam_from_cond = max_eig / max(2.0, float(max_cond) - 1.0)
-    lam = max(lam_from_diag, lam_from_cond, 1e-6)
-    cond_est = (max_eig + lam) / lam
+    if cache_file is not None:
+        safetensors_io.write_safetensors(
+            cache_file,
+            {"cov": cov_sum.float()},
+            metadata={
+                "format": "weight_island_cov_v1",
+                "model_sig": model_sig,
+                "model_name": model_name,
+                "layer_idx": str(layer_idx),
+                "n_tokens": str(n_tokens),
+                "max_eig": f"{max_eig:.12g}",
+                "corpus_hash": corpus_hash or "",
+            },
+        )
 
-    gram_reg = gram + lam * torch.eye(n_tokens, dtype=torch.float64)
-    gram_chol = torch.linalg.cholesky(gram_reg)
-    return CovarianceStats(
+    return CovarianceStats.from_covariance(
+        cov_sum,
         layer_idx=layer_idx,
-        a_mat=a_mat,
-        gram_chol=gram_chol,
-        lam=lam,
         n_tokens=n_tokens,
+        ridge_scale=ridge_scale,
+        max_cond=max_cond,
         max_eig=max_eig,
-        cond_est=round(cond_est, 2),
+        cache_hit=False,
     )
+
 
 
 def capture_subject_key_and_out(
@@ -469,13 +632,19 @@ class IslandROME:
         layer_idx: int | None = None,
         ridge_scale: float = 0.5,
         max_cond: float = 100.0,
-        cov_corpus: Sequence[str] = NEUTRAL_COV_CORPUS,
+        cov_corpus: Iterable[str] = NEUTRAL_COV_CORPUS,
+        max_cov_tokens: int | None = None,
+        cov_cache_dir: str | Path | None = None,
+        corpus_id: str | None = None,
     ) -> None:
         self.island = island
         self.layer_idx = island.default_layer if layer_idx is None else int(layer_idx)
         self.ridge_scale = ridge_scale
         self.max_cond = max_cond
         self.cov_corpus = cov_corpus
+        self.max_cov_tokens = max_cov_tokens
+        self.cov_cache_dir = cov_cache_dir
+        self.corpus_id = corpus_id
         self._cov: CovarianceStats | None = None
 
     def ensure_covariance(self) -> CovarianceStats:
@@ -486,6 +655,9 @@ class IslandROME:
                 corpus=self.cov_corpus,
                 ridge_scale=self.ridge_scale,
                 max_cond=self.max_cond,
+                max_tokens=self.max_cov_tokens,
+                cache_dir=self.cov_cache_dir,
+                corpus_id=self.corpus_id,
             )
         return self._cov
 
@@ -532,6 +704,7 @@ class IslandROME:
             "rel_norm_pct": rel_norm,
             "cond_est": cov.cond_est,
             "cov_tokens": cov.n_tokens,
+            "cov_cache_hit": cov.cache_hit,
             "total_seconds": round(time.time() - t0, 2),
             **opt_info,
         }
@@ -547,7 +720,10 @@ class IslandMEMIT:
         ridge_scale: float = 0.5,
         max_cond: float = 100.0,
         mom2_weight: float = 50.0,
-        cov_corpus: Sequence[str] = NEUTRAL_COV_CORPUS,
+        cov_corpus: Iterable[str] = NEUTRAL_COV_CORPUS,
+        max_cov_tokens: int | None = None,
+        cov_cache_dir: str | Path | None = None,
+        corpus_id: str | None = None,
     ) -> None:
         self.island = island
         self.edit_layers = tuple(sorted(island.island_layers if edit_layers is None else edit_layers))
@@ -557,6 +733,9 @@ class IslandMEMIT:
         self.max_cond = max_cond
         self.mom2_weight = float(mom2_weight)
         self.cov_corpus = cov_corpus
+        self.max_cov_tokens = max_cov_tokens
+        self.cov_cache_dir = cov_cache_dir
+        self.corpus_id = corpus_id
         self._covs: dict[int, CovarianceStats] = {}
 
     def ensure_covariances(self) -> dict[int, CovarianceStats]:
@@ -568,6 +747,9 @@ class IslandMEMIT:
                     corpus=self.cov_corpus,
                     ridge_scale=self.ridge_scale,
                     max_cond=self.max_cond,
+                    max_tokens=self.max_cov_tokens,
+                    cache_dir=self.cov_cache_dir,
+                    corpus_id=self.corpus_id,
                 )
         return self._covs
 
