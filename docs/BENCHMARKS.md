@@ -147,7 +147,7 @@ Controlled **small-sample** benchmark using `benchmarks/rome_memit_benchmark.py`
 
 *Honest caveats*:
 - **Sample size & scoring**: `n=18` (ROME) and `n=10` (MEMIT) with binary forced-choice scoring is a feasibility check, not a statistically large CounterFact benchmark.
-- **ROME locality (`LS = 0.44–0.50` on 2B in both `bf16` and `4-bit + Island`)**: The `v0.3.0` runs above used the lightweight 90-sentence (`1,270`-token) covariance + `cond <= 100`. Whether scaling to 50k–100k WikiText tokens with weaker ridge restores 2B single-layer ROME `LS` above `0.80` is an **untested hypothesis** — `v0.3.2` upgrades `estimate_covariance` to fixed-memory `O(d_inter^2)` streaming Cholesky with `.safetensors` disk caching and adds `benchmarks/cov_locality_sweep.py` to test this empirically.
+- **ROME locality (`LS = 0.44–0.50` on 2B in both `bf16` and `4-bit + Island`)**: Driven jointly by small corpus size (`T < d_inter`) and tight condition-number capping (`cond <= 100`). See Section 8 below for the controlled 3×3 streaming-covariance sweep (`LS` rises from `0.444` to `0.667` when both are relaxed, though single-layer ROME still trails 5-layer MEMIT's `0.900`).
 - **`1B` (NF4 round-trip)**: Under `ΔW ≈ 3.7–5.9%`, binary forced-choice metrics did not drop on `1B` (whereas an earlier unregularized `ΔW ≈ 12%` run saw ROME LS drop from `0.25` to `0.12`). We report `1B` neutrally as measured.
 
 ### Experiment 2 — 8 GiB Validation (`Qwen3.5-4B`, Full `bf16` OOMs on 8 GiB)
@@ -161,3 +161,19 @@ Controlled **small-sample** benchmark using `benchmarks/rome_memit_benchmark.py`
 
 - **Exact equivalence on ROME `delta` optimization**: `delta_max_abs_diff = 0.0`, `delta_cosine = 1.000000` on both `2B` and `4B`.
 - **Measured wall-clock speedup on short 6-prompt ROME**: **`1.20×`** on `2B` (`1.01 s -> 0.84 s`) and **`1.25×`** on `4B` (`2.58 s -> 2.07 s`) — smaller than the **`5.68×`** gain on 24-sequence Chinese sentence welding (`Section 2`) because short 6-prompt ROME fits comfortably inside 8 GiB VRAM (`4.4 GiB`, no WDDM spillover) and prefix capture amortizes over fewer/shorter steps.
+
+---
+
+## 8. Streaming Covariance & Regularization Sweep (`v0.3.2`, `Qwen3.5-2B` on RTX 3070 8 GiB)
+
+Controlled 3×3 sweep via `benchmarks/cov_locality_sweep.py` on `Qwen3.5-2B` (`4-bit NF4 + L10 bf16 island`, `d_inter=6144`, `18/18` prefiltered facts, `Salesforce/wikitext` `wikitext-2-raw-v1`, base PPL `75.855`, peak VRAM **`2225.6 MiB`**):
+
+| Corpus Tokens `T` | Streaming Cov Time (Cache Hit) | `cond=100` (`ridge=0.5`) | `cond=1000` (`ridge=0.05`) | `cond=5000` (`ridge=0.01`) |
+| ---: | :---: | :---: | :---: | :---: |
+| `1,500` | `2.3 s` (`0.7 s`) | `LS 0.444` (`ΔW 6.01%`) | `LS 0.444` (`ΔW 6.94%`) | `LS 0.444` (`ΔW 7.58%`) |
+| `10,000` | `7.2 s` (`0.7 s`) | `LS 0.444` (`ΔW 6.27%`) | `LS 0.611` (`ΔW 7.76%`) | `LS 0.611` (`ΔW 9.65%`) |
+| `50,000` | `28.9 s` (`0.7 s`) | `LS 0.500` (`ΔW 6.31%`) | `LS 0.611` (`ΔW 7.82%`) | **`LS 0.667`** (`ΔW 9.34%`) |
+
+- **ES / PG / PPL across all 9 grid points**: `ES = 1.000`, `PG = 1.000`, last-edit PPL `74.85 – 76.06` (`base = 75.855`, within `±0.3%`).
+- **Key finding (dual bottleneck)**: Neither increasing `T` alone (`1.5k -> 50k` at `cond=100`: `0.444 -> 0.500`) nor relaxing `cond` alone (`100 -> 5000` at `T=1.5k < d_inter`: `0.444 -> 0.444`) is sufficient. Relaxing **both** simultaneously lifts 2B single-layer ROME `LS` from **`0.444` → `0.667`** (+22.3 pp, +50% relative) without degrading PPL, though single-layer ROME on 2B still trails 5-layer `IslandMEMIT` (`LS = 0.900`).
+

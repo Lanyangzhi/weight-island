@@ -58,7 +58,7 @@ def _iter_hf_wikitext() -> Iterable[str]:
     """Stream English WikiText-103 lines via HuggingFace datasets (if installed)."""
     from datasets import load_dataset  # type: ignore[import-not-found]
 
-    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split="train", streaming=True)
+    ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train", streaming=True)
     for row in ds:
         txt = (row.get("text") or "").strip()
         if len(txt) >= 30 and not txt.startswith("="):
@@ -121,7 +121,7 @@ def main() -> None:
     island = PrecisionIsland.from_pretrained(
         model_dir,
         layer_indices=(layer_idx,),
-        load_in_4bit=not args.bf16,
+        quant_4bit=not args.bf16,
     )
     facts = _prefilter_facts(island)[: args.max_facts]
     base_ppl = round(island.perplexity(PPL_EN), 3)

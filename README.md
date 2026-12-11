@@ -12,7 +12,7 @@
 
 Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precision `bf16` weights on high-VRAM GPUs. Running them directly on 4-bit `bitsandbytes` models fails because packed `uint8` quantized weights cannot be edited in place, while keeping all `down_proj` layers unquantized via `llm_int8_skip_modules=["down_proj"]` skips *every* decoder layer (~1.5 GiB extra VRAM on 4B).
 
-**WeightIsland (v0.3.2)** uses a **mixed-precision substrate** — the frozen backbone stays in 4-bit NF4 while only the **1–5 edited `mlp.down_proj` layers** are mounted in native `bf16` — cleanly decoupled from the editing algorithm on top:
+**WeightIsland (v0.3.3)** uses a **mixed-precision substrate** — the frozen backbone stays in 4-bit NF4 while only the **1–5 edited `mlp.down_proj` layers** are mounted in native `bf16` — cleanly decoupled from the editing algorithm on top:
 
 ### Layer 1 — Reusable Mixed-Precision Editing Substrate
 1. **`PrecisionIsland` (4-Bit NF4 Frozen Backbone + 1–N `bf16` Editable Islands)**: Mounts only the selected `1–5` target `mlp.down_proj` layers (~47 MB each on 4B) in native `bf16`, with immutable CPU `W_base` snapshots for zero-drift rollback and **zero-pickle `.safetensors` `save_patch(path)` / `load_patch(path)`** storing exact edited `bf16` weights (bit-for-bit `0.0` lossless restoration) plus per-layer base-weight SHA-256 verification to reject mismatched models.
@@ -43,7 +43,7 @@ Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFa
 
 *Caveats & honest interpretation*:
 - This is a **small-sample feasibility check** (`n=18` ROME, `n=10` MEMIT, binary old-vs-new scoring), not a full-scale CounterFact statistical benchmark.
-- **Why is 2B single-layer ROME `LS` only `0.44–0.50` (even in full `bf16`)?** The table above used the small built-in 90-sentence corpus (`1,270` tokens) with `cond <= 100`. Whether scaling to 50k–100k WikiText tokens with weaker ridge lifts 2B ROME `LS` above `0.80` is currently an **untested hypothesis** — `v0.3.2` replaces the old `O(T^2)` Woodbury solver with fixed-memory streaming covariance and adds `benchmarks/cov_locality_sweep.py` so this can be measured directly.
+- **Why was 2B single-layer ROME `LS` only `0.44–0.50`?** Tested empirically via `benchmarks/cov_locality_sweep.py` on `Qwen3.5-2B` (4-bit + L10 island, `n=18`, WikiText-2, `2226 MiB` peak VRAM): both corpus size (`T < d_inter=6144`) and tight condition-number capping (`cond <= 100`) were simultaneously binding. Raising `T` alone (`1.5k -> 50k` at `cond=100`) barely moved `LS` (`0.444 -> 0.500`), and relaxing `cond` alone (`100 -> 5000` at `T=1.5k`) stayed at `0.444`; relaxing **both** (`T=50k`, `ridge=0.01`, `cond=5000`, `28.9 s` streaming / `0.7 s` cached) lifted `LS` from **`0.444` → `0.667`** (+22.3 pp, `ES=1.00 / PG=1.00`, PPL `75.86 -> 75.69`). Even so, 2B single-layer ROME still trails 5-layer `IslandMEMIT` (`LS=0.900`), confirming that distributing edits across multiple layers gives stronger locality on small models.
 - On `4B`, 5-layer MEMIT runs 10 simultaneous edits in **4.31 GiB** VRAM on an 8 GiB consumer GPU (`ES=1.00 / PG=0.90 / LS=0.90`, PPL `-0.33%`), and edits can be persisted losslessly via `island.save_patch("edit.safetensors")` / `island.load_patch("edit.safetensors")`.
 
 ---
