@@ -11,12 +11,15 @@ capture:
   2. The exact per-layer keyword arguments (e.g., hybrid linear/full attention masks on
      Qwen3.5, rotary ``position_embeddings``, ``position_ids``, etc.).
 
-During the optimization loop, only ``layers[layer_idx:] -> final_norm -> lm_head`` runs,
-cutting peak VRAM and accelerating value optimization by 5x+ with 0.000e+00 numerical diff
-while staying completely decoupled from private ``transformers`` internals.
+During the optimization loop, only ``layers[layer_idx:] -> final_norm -> lm_head`` runs
+with ``0.000e+00`` numerical diff. Measured speedup depends on workload regime:
+~1.2x–1.25x on short 6-prompt ROME loops that already fit in VRAM, and up to ~5.7x on
+24-sequence full-sentence welding where eliminating prefix activations avoids Windows
+WDDM VRAM spillover.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import torch
@@ -95,6 +98,11 @@ class TailCacheRunner:
         """Build cached prefix chunks for ``(input_ids, attention_mask)`` starting at ``layer_idx``."""
         final_norm, lm_head = resolve_tail_heads(island.model)
         if final_norm is None or lm_head is None:
+            warnings.warn(
+                "TailCacheRunner could not locate final_norm / lm_head; falling back to full-forward.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return None
 
         tail_layers = island.layers[layer_idx:]
@@ -139,13 +147,23 @@ class TailCacheRunner:
                         logits_to_keep=1,
                         use_cache=False,
                     )
-            except Exception:
+            except Exception as exc:
+                warnings.warn(
+                    f"TailCacheRunner.build failed ({type(exc).__name__}: {exc}); falling back to full-forward.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 return None
             finally:
                 for h in hooks:
                     h.remove()
 
             if not captured_in or any(k is None for k in captured_kw):
+                warnings.warn(
+                    "TailCacheRunner.build did not capture all tail layer inputs/kwargs; falling back to full-forward.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 return None
             chunks.append(TailChunk(hidden_in=captured_in[0], layer_kwargs=captured_kw))  # type: ignore[arg-type]
 

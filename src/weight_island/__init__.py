@@ -1,9 +1,9 @@
-"""WeightIsland — algorithm-agnostic 4-bit weight-editing runtime on consumer GPUs."""
+"""WeightIsland — mixed-precision 4-bit + bf16 island weight-editing toolkit for consumer GPUs."""
 from __future__ import annotations
 
 import importlib
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "safetensors_io": (".safetensors_io", None),

@@ -130,11 +130,11 @@ Verified from a clean checkout (`torch 2.11.0+cu128`, `transformers 5.27.0`, `bi
 
 ---
 
-## 7. Algorithm Generality: Classic ROME & 5-Layer MEMIT on `PrecisionIsland` (`v0.3.0`, RTX 3070 8 GiB)
+## 7. Small-Scale ROME & 5-Layer MEMIT Feasibility Check on `PrecisionIsland` (`v0.3`, RTX 3070 8 GiB)
 
-Controlled benchmark using `benchmarks/rome_memit_benchmark.py` (`18/18` pre-screened CounterFact-style facts where unmodified models know both the fact and its locality neighbor; `N=10` simultaneous batch for 5-layer MEMIT; Woodbury covariance with `1,270` neutral tokens and `cond(C + λI) = 100.0`; `λ_KL = 0.0625`; `clamp_factor = 4.0`; `mom2_weight = 50.0`):
+Controlled **small-sample** benchmark using `benchmarks/rome_memit_benchmark.py` (`18/18` pre-screened CounterFact-style facts, binary old-vs-new scoring; `N=10` simultaneous batch for 5-layer MEMIT; lightweight built-in Woodbury covariance with `1,270` neutral tokens and `cond(C + λI) = 100.0`; `λ_KL = 0.0625`; `clamp_factor = 4.0`; `mom2_weight = 50.0`):
 
-### Experiment 1 — Same-GPU Gold Comparison (`Qwen3.5-2B`, RTX 3070 8 GiB)
+### Experiment 1 — Same-GPU Feasibility Comparison (`Qwen3.5-2B`, RTX 3070 8 GiB)
 
 | Arm | Method | ES | PG | LS | `ΔW` Rel. Norm | PPL (`base -> after`) | Time | Peak VRAM |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- | ---: | ---: |
@@ -145,9 +145,12 @@ Controlled benchmark using `benchmarks/rome_memit_benchmark.py` (`18/18` pre-scr
 | `1B` `1A` -> NF4 round-trip | MEMIT×5 (L8–12) | `1.00` | `1.00` | `0.900` | — | — | — | — |
 | `1C` **4-bit + 5 Islands** | **IslandMEMIT (L8–12)** | **`1.00`** | **`1.00`** | **`0.900`** | **`3.7–5.9%`/layer** | `76.62 -> 76.84` (`+0.29%`) | **`34.6 s`** | **`2255 MiB`** |
 
-*Honest note on `1B` (NF4 round-trip)*: Under well-regularized `v0.3.0` edits (`ΔW ≈ 3.7–5.9%`), the coarse binary forced-choice metric (`logP(new) > logP(old)`) did not drop on `1B` (whereas an earlier unregularized `ΔW ≈ 12%` run saw ROME LS drop from `0.25` to `0.12`). We report `1B` as a neutral binary check rather than claiming NF4 destruction under every hyperparameter setting; the decisive proven win of `1C` is matching full `bf16` natively on a 4-bit backbone with **45% less VRAM** and zero LoRA bottleneck.
+*Honest caveats*:
+- **Sample size & scoring**: `n=18` (ROME) and `n=10` (MEMIT) with binary forced-choice scoring is a feasibility check, not a statistically large CounterFact benchmark.
+- **ROME locality (`LS = 0.44–0.50` on 2B in both `bf16` and `4-bit + Island`)**: Driven by the lightweight built-in 90-sentence (`1,270`-token) covariance + strong `cond <= 100` regularization rather than large-scale Wikipedia statistics. Supplying a larger `cov_corpus` is recommended for strict locality requirements.
+- **`1B` (NF4 round-trip)**: Under `ΔW ≈ 3.7–5.9%`, binary forced-choice metrics did not drop on `1B` (whereas an earlier unregularized `ΔW ≈ 12%` run saw ROME LS drop from `0.25` to `0.12`). We report `1B` neutrally as measured.
 
-### Experiment 2 — 8 GiB Overclock Validation (`Qwen3.5-4B`, Full `bf16` OOMs on 8 GiB)
+### Experiment 2 — 8 GiB Validation (`Qwen3.5-4B`, Full `bf16` OOMs on 8 GiB)
 
 | Method (`4-bit NF4 + Islands`) | ES | PG | LS | `ΔW` Rel. Norm | PPL (`base=50.323`) | Time | Peak VRAM |
 | :--- | :---: | :---: | :---: | :---: | :--- | ---: | ---: |

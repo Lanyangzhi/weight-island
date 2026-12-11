@@ -172,6 +172,28 @@ class TestOptionalTorchAndIO(unittest.TestCase):
             rows = safetensors_io.read_rows(p, "w", [2, 0])
             self.assertEqual(rows.tolist(), [arr[2].tolist(), arr[0].tolist()])
 
+            # PrecisionIsland save_patch / load_patch round-trip test
+            from weight_island.island import PrecisionIsland
+
+            class TinyModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.layers = torch.nn.ModuleList([torch.nn.Module()])
+                    self.layers[0].mlp = torch.nn.Module()
+                    self.layers[0].mlp.down_proj = torch.nn.Linear(4, 3, bias=False, dtype=torch.bfloat16)
+
+            tm = TinyModel()
+            isl = PrecisionIsland(tm, tok, device="cpu", dtype=torch.bfloat16, island_layers=(0,), quantized=False)
+            delta = torch.full((3, 4), 0.25, dtype=torch.float32)
+            isl.apply_delta(delta, layer_idx=0, reset_first=True)
+            patch_file = Path(td) / "edit_patch.pt"
+            isl.save_patch(patch_file, metadata={"editor": "test"})
+            isl.reset_all_islands()
+            self.assertLess(float(isl.current_delta(0).abs().max()), 1e-6)
+            loaded = isl.load_patch(patch_file)
+            self.assertEqual(loaded["metadata"]["editor"], "test")
+            self.assertLess(float((isl.current_delta(0).float() - delta).abs().max()), 1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

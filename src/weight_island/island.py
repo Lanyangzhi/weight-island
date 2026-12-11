@@ -181,6 +181,50 @@ class PrecisionIsland:
         mod = self.layers[idx].mlp.down_proj
         return (mod.weight.detach().float().cpu() - self.snapshots[idx].float()).to(torch.bfloat16)
 
+    def save_patch(
+        self,
+        path: str | Path,
+        layer_indices: Sequence[int] | None = None,
+        metadata: dict | None = None,
+    ) -> Path:
+        """Persist current island ``bf16`` deltas ``W_current - W_base`` to a compact ``.pt`` file.
+
+        Works identically for edits produced by AnchorWeld, IslandROME, IslandMEMIT, or
+        GlobalPriorShift without requiring re-quantization of the full model.
+        """
+        out_path = Path(path)
+        targets = tuple(self.island_layers if layer_indices is None else layer_indices)
+        deltas = {int(idx): self.current_delta(idx) for idx in targets}
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "format": "weight_island_patch_v1",
+                "island_layers": list(targets),
+                "deltas": deltas,
+                "metadata": dict(metadata) if metadata else {},
+            },
+            out_path,
+        )
+        return out_path
+
+    def load_patch(self, path: str | Path, reset_first: bool = True) -> dict:
+        """Load a saved ``.pt`` island patch and apply its deltas onto mounted ``bf16`` islands."""
+        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+        deltas: dict[int, torch.Tensor] = payload["deltas"]
+        applied: dict[int, float] = {}
+        for idx, delta_w in deltas.items():
+            idx_int = int(idx)
+            if idx_int not in self.snapshots:
+                raise KeyError(
+                    f"Patch targets layer {idx_int}, which is not mounted as a bf16 island "
+                    f"(mounted: {sorted(self.snapshots.keys())})."
+                )
+            applied[idx_int] = self.apply_delta(delta_w, layer_idx=idx_int, reset_first=reset_first)
+        return {
+            "applied_rel_norm_pct": applied,
+            "metadata": payload.get("metadata", {}),
+        }
+
     @torch.inference_mode()
     def perplexity(self, sentences: Sequence[str]) -> float:
         """Compute token-weighted perplexity across a list of evaluation sentences."""

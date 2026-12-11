@@ -1,6 +1,6 @@
 # WeightIsland
 
-**Algorithm-agnostic 4-bit weight-editing runtime on consumer 8 GiB GPUs.**
+**Mixed-precision 4-bit backbone + `bf16` island weight-editing toolkit for consumer 8 GiB GPUs.**
 
 [中文文档 (README_CN.md)](README_CN.md) · [Benchmarks](docs/BENCHMARKS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
@@ -8,13 +8,13 @@
 
 ## Why WeightIsland?
 
-Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precision `bf16` weights on high-VRAM GPUs. Running them on 4-bit `bitsandbytes` models either fails (packed `uint8` weights cannot be edited in place) or degrades sharply when forced into external LoRA subspaces.
+Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precision `bf16` weights on high-VRAM GPUs. Running them directly on 4-bit `bitsandbytes` models fails because packed `uint8` quantized weights cannot be edited in place, while keeping all `down_proj` layers unquantized via `llm_int8_skip_modules=["down_proj"]` skips *every* decoder layer (~1.5 GiB extra VRAM on 4B).
 
-**WeightIsland (v0.3)** separates the **hardware substrate** from the **editing algorithm**:
+**WeightIsland (v0.3.1)** uses a **mixed-precision substrate** — the frozen backbone stays in 4-bit NF4 while only the **1–5 edited `mlp.down_proj` layers** are mounted in native `bf16` — cleanly decoupled from the editing algorithm on top:
 
-### Layer 1 — Reusable 4-Bit Editing Substrate
-1. **`PrecisionIsland` (1 to N `bf16` Islands on a 4-Bit NF4 Backbone)**: Load a 4B model in 4-bit NF4 while mounting **1–5 target MLP `down_proj` layers** (~47 MB each) in native `bf16`, with immutable CPU `W_base` snapshots for zero-drift rollback. Supports both single-layer editors (AnchorWeld, ROME) and multi-layer batch editors (5-layer MEMIT at ~235 MB extra VRAM).
-2. **`TailCacheRunner` (Model-Agnostic Prefix-Cached Tail Engine)**: Captures frozen layers `0..layer_idx-1` and architecture-specific masks/RoPE once via `register_forward_pre_hook(..., with_kwargs=True)`, then replays only `layers[layer_idx:] -> norm -> lm_head` during value optimization with **0.000e+00 numerical diff** (`cos = 1.000000`).
+### Layer 1 — Reusable Mixed-Precision Editing Substrate
+1. **`PrecisionIsland` (4-Bit NF4 Frozen Backbone + 1–N `bf16` Editable Islands)**: Mounts only the selected `1–5` target `mlp.down_proj` layers (~47 MB each on 4B) in native `bf16`, with immutable CPU `W_base` snapshots for zero-drift rollback and **`save_patch(path)` / `load_patch(path)`** to persist edited island deltas as compact `.pt` files without re-quantizing the full model.
+2. **`TailCacheRunner` (Model-Agnostic Prefix-Cached Tail Engine)**: Captures frozen layers `0..layer_idx-1` and architecture-specific masks/RoPE once via `register_forward_pre_hook(..., with_kwargs=True)`, then replays only `layers[layer_idx:] -> norm -> lm_head` during value optimization with **0.000e+00 numerical diff** (`cos = 1.000000`). Emits an explicit `RuntimeWarning` if falling back to full-forward.
 3. **`safetensors_io` (Pure-Byte Tensor & Row Reader)**: Extracts exact `bf16` tensors and vocabulary rows before `bitsandbytes` initialization, bypassing Windows `safetensors>=0.8` >4 GiB access violations.
 
 ### Layer 2 — Pluggable Editors Built on Top
@@ -25,21 +25,24 @@ Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precis
 
 ---
 
-## Measured Proof of Algorithm Generality (v0.3, Single RTX 3070 8 GiB)
+## Small-Scale ROME & MEMIT Feasibility Check (v0.3, Single RTX 3070 8 GiB)
 
-Same-GPU controlled comparison on `Qwen3.5-2B` (18 pre-screened CounterFact-style facts, 10-fact batch for 5-layer MEMIT) and 8 GiB overclock validation on `Qwen3.5-4B` (where full `bf16` OOMs):
+Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFact-style facts, 10-fact batch for 5-layer MEMIT, binary forced-choice scoring) and 8 GiB validation on `Qwen3.5-4B` (where full `bf16` OOMs):
 
 | Model & Precision Arm | Method | Edit Success (ES) | Paraphrase Gen. (PG) | Locality (LS) | PPL Delta | Time | Peak VRAM |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
-| `2B` Full `bf16` (gold ref) | ROME (L12) | `1.00` | `1.00` | `0.444` | `-0.36%` | `41.4 s` | `4089 MiB` |
-| `2B` **4-bit + 1 Island** | **IslandROME (L12)** | **`1.00`** | **`1.00`** | **`0.500`** | **`-0.68%`** | **`36.6 s`** | **`2265 MiB` (-45%)** |
-| `2B` Full `bf16` (gold ref) | MEMIT×5 (L8–12) | `1.00` | `1.00` | `0.900` | `+1.52%` | `32.2 s` | `4081 MiB` |
-| `2B` **4-bit + 5 Islands** | **IslandMEMIT (L8–12)** | **`1.00`** | **`1.00`** | **`0.900`** | **`+0.29%`** | **`34.6 s`** | **`2255 MiB` (-45%)** |
+| `2B` Full `bf16` (baseline) | ROME (L12, n=18) | `1.00` | `1.00` | `0.444` | `-0.36%` | `41.4 s` | `4089 MiB` |
+| `2B` **4-bit + 1 Island** | **IslandROME (L12, n=18)** | **`1.00`** | **`1.00`** | **`0.500`** | **`-0.68%`** | **`36.6 s`** | **`2265 MiB` (-45%)** |
+| `2B` Full `bf16` (baseline) | MEMIT×5 (L8–12, n=10) | `1.00` | `1.00` | `0.900` | `+1.52%` | `32.2 s` | `4081 MiB` |
+| `2B` **4-bit + 5 Islands** | **IslandMEMIT (L8–12, n=10)** | **`1.00`** | **`1.00`** | **`0.900`** | **`+0.29%`** | **`34.6 s`** | **`2255 MiB` (-45%)** |
 | `4B` Full `bf16` | ROME / MEMIT | *OOM on 8 GiB* | — | — | — | — | > 9.3 GiB |
-| `4B` **4-bit + 1 Island** | **IslandROME (L14)** | **`1.00`** | **`0.917`** | **`0.722`** | **`+0.53%`** | **`61.7 s`** | **`4470 MiB`** |
-| `4B` **4-bit + 5 Islands** | **IslandMEMIT (L11–15, N=10)** | **`1.00`** | **`0.900`** | **`0.900`** | **`-0.33%`** | **`55.3 s`** | **`4415 MiB`** |
+| `4B` **4-bit + 1 Island** | **IslandROME (L14, n=18)** | **`1.00`** | **`0.917`** | **`0.722`** | **`+0.53%`** | **`61.7 s`** | **`4470 MiB`** |
+| `4B` **4-bit + 5 Islands** | **IslandMEMIT (L11–15, n=10)** | **`1.00`** | **`0.900`** | **`0.900`** | **`-0.33%`** | **`55.3 s`** | **`4415 MiB`** |
 
-*Takeaway*: On `2B`, `4-bit NF4 + PrecisionIsland` matches full-precision `bf16` ROME and 5-layer MEMIT point-for-point while cutting peak VRAM by **45%**. On `4B`, 5-layer MEMIT writes 10 facts simultaneously at `ES=1.00 / PG=0.90 / LS=0.90` with `-0.33%` PPL drift in **4.31 GiB** VRAM on a single 8 GiB GPU.
+*Caveats & honest interpretation*:
+- This is a **small-sample feasibility check** (`n=18` ROME, `n=10` MEMIT, binary old-vs-new scoring), not a full-scale CounterFact statistical benchmark.
+- **Why is 2B single-layer ROME `LS` only `0.44–0.50` (even in full `bf16`)?** The built-in neutral covariance uses only ~90 sentences (`1,270` tokens) with strong regularization (`cond <= 100`) for fast out-of-the-box runs, rather than a large-scale Wikipedia covariance matrix. For production or strict locality requirements, pass a larger domain/Wikipedia corpus into `IslandROME(..., cov_corpus=...)` and evaluate on a larger sample.
+- On `4B`, 5-layer MEMIT runs 10 simultaneous edits in **4.31 GiB** VRAM on an 8 GiB consumer GPU (`ES=1.00 / PG=0.90 / LS=0.90`, PPL `-0.33%`), and edits can be persisted via `island.save_patch("edit.pt")` / `island.load_patch("edit.pt")`.
 
 ---
 
