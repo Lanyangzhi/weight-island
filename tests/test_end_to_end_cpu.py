@@ -247,7 +247,7 @@ class TestEndToEndCPU(unittest.TestCase):
         from weight_island.rome_memit import EditSpec, IslandMEMIT, IslandROME
 
         tok = _TinyTokenizer()
-        model = _build_tiny_lm(dtype=torch.bfloat16, seed=19)
+        model = _build_tiny_lm(n_layers=4, dtype=torch.bfloat16, seed=19)
         island = PrecisionIsland(model, tok, device="cpu", dtype=torch.bfloat16, island_layers=(1, 2), quantized=False)
 
         corpus = [
