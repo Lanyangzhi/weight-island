@@ -1,9 +1,9 @@
-"""WeightIsland — lightweight single-layer weight editing on consumer GPUs."""
+"""WeightIsland — algorithm-agnostic 4-bit weight-editing runtime on consumer GPUs."""
 from __future__ import annotations
 
 import importlib
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "safetensors_io": (".safetensors_io", None),
@@ -12,10 +12,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "make_bf16_linear": (".island", "make_bf16_linear"),
     "read_down_proj_weight": (".island", "read_down_proj_weight"),
     "read_vocab_rows": (".island", "read_vocab_rows"),
+    "TailCacheRunner": (".tail_cache", "TailCacheRunner"),
+    "TailChunk": (".tail_cache", "TailChunk"),
     "AnchorWeld": (".anchor_weld", "AnchorWeld"),
     "WeldResult": (".anchor_weld", "WeldResult"),
     "find_entity_token_pos": (".anchor_weld", "find_entity_token_pos"),
     "pack_sentence_batch": (".anchor_weld", "pack_sentence_batch"),
+    "IslandROME": (".rome_memit", "IslandROME"),
+    "IslandMEMIT": (".rome_memit", "IslandMEMIT"),
+    "EditSpec": (".rome_memit", "EditSpec"),
+    "CovarianceStats": (".rome_memit", "CovarianceStats"),
+    "estimate_covariance": (".rome_memit", "estimate_covariance"),
+    "evaluate_edit_spec": (".rome_memit", "evaluate_edit_spec"),
     "ResetWindow": (".reset_window", "ResetWindow"),
     "MemorySlot": (".reset_window", "MemorySlot"),
     "GateBridge": (".gate_bridge", "GateBridge"),

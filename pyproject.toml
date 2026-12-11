@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weight-island"
-version = "0.2.0"
-description = "Lightweight single-layer native weight editing on consumer 8GB GPUs via 4-bit NF4 backbone + bf16 editable island"
+version = "0.3.0"
+description = "Algorithm-agnostic 4-bit weight-editing runtime on consumer 8GB GPUs (multi-layer bf16 PrecisionIsland + TailCacheRunner + AnchorWeld / ROME / MEMIT)"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"

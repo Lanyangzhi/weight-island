@@ -101,7 +101,13 @@ Replacing gradient-optimized `V` with direct closed-form `lm_head` token vectors
 
 ## 5. Zero-Backprop Rank-1 `GlobalPriorShift` (4B, 4-bit + L14 Island)
 
-Measured on `Qwen3.5-4B` (`beta=1.7414`, baseline PPL `65.31`, PPL at unit shift `66.01` = `+1.08%`):
+Measured on `Qwen3.5-4B` (`4-bit NF4 + L14 bf16`, RTX 3070 8 GiB):
+
+- **Neutralized merchant-reputation demo (`examples/global_prior_shift_demo.py`, clean-room v0.2.0 verification)**:
+  - Calibrated `beta = 1.5417`, PPL delta **`-1.91%`**.
+  - Pure rank-1 prior shifted unseen merchant `trustworthy` predictions from **`8 / 8` → `1 / 8`** (zero prompt tokens, zero backprop).
+  - Stacking 12 specific entity overrides on top preserved **`12 / 12` (100%)** seen entity accuracy.
+- **Original binary prior calibration sweep** (`beta = 1.7414`, baseline PPL `65.31`, PPL at unit shift `66.01` = `+1.08%`):
 
 | Profile | Prior Score | Pure Rank-1 Unseen Positive Probes | Pure Rank-1 PPL | Stacked Window Counter-Example Preserved |
 | :--- | ---: | :---: | ---: | :---: |
@@ -110,3 +116,45 @@ Measured on `Qwen3.5-4B` (`beta=1.7414`, baseline PPL `65.31`, PPL at unit shift
 | Negative-skewed profile | `+0.82` | **0 / 8** | `65.90` (+0.9%) | **Yes** |
 
 *Note*: Stacking heavy gradient-fitted entity edits sharing the exact same category suffix on top of a rank-1 prior can partially pull unseen probes back toward the dominant window class (`6/8 -> 2/8`), so keep window overrides balanced or use distinct entity anchors.
+
+---
+
+## 6. Clean-Room End-to-End Verification (`v0.2.0`, Fresh `.venv` on RTX 3070 8 GiB)
+
+Verified from a clean checkout (`torch 2.11.0+cu128`, `transformers 5.27.0`, `bitsandbytes 0.50.2`):
+
+- `pytest tests/` -> **2 passed** (`11.5 s`).
+- `examples/quickstart_fact_edit.py` (`4B`, 4-bit + L14) -> **11.8 s** weld (`loss 0.3247`), `2/2` hits, `2/2` controls gated (`0.38 / 0.34`), clean rollback.
+- `examples/rpg_npc_demo.py --eval` (`4B`, `--target-loss 0.35`, model-agnostic `pre_hook` Tail-Cache) -> **37.1 s** weld (`keys 12.9 s`, `prefix cache 1.3 s`, `ΔW 54.17%`), **8/8** triggered (`5` verbatim + `3` paraphrase), **0/4** spillover (`陈妈 0.487` vs gate `0.774`), full bidirectional world reversal verified, Chinese PPL `60.31 -> 62.19 (+3.12%) -> 60.99 (+1.13%)`.
+- `examples/global_prior_shift_demo.py` (`4B`) -> `beta 1.5417`, PPL `-1.91%`, unseen shift `8/8 -> 1/8`, stacked window `12/12`.
+
+---
+
+## 7. Algorithm Generality: Classic ROME & 5-Layer MEMIT on `PrecisionIsland` (`v0.3.0`, RTX 3070 8 GiB)
+
+Controlled benchmark using `benchmarks/rome_memit_benchmark.py` (`18/18` pre-screened CounterFact-style facts where unmodified models know both the fact and its locality neighbor; `N=10` simultaneous batch for 5-layer MEMIT; Woodbury covariance with `1,270` neutral tokens and `cond(C + λI) = 100.0`; `λ_KL = 0.0625`; `clamp_factor = 4.0`; `mom2_weight = 50.0`):
+
+### Experiment 1 — Same-GPU Gold Comparison (`Qwen3.5-2B`, RTX 3070 8 GiB)
+
+| Arm | Method | ES | PG | LS | `ΔW` Rel. Norm | PPL (`base -> after`) | Time | Peak VRAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- | ---: | ---: |
+| `1A` Full `bf16` | ROME (L12, 18×1) | `1.00` | `1.00` | `0.444` | `5.61%` | `64.54 -> 64.31` (`-0.36%`) | `41.4 s` | `4089 MiB` |
+| `1B` `1A` -> NF4 round-trip | ROME (L12) | `1.00` | `1.00` | `0.444` | — | — | — | — |
+| `1C` **4-bit + 1 Island** | **IslandROME (L12)** | **`1.00`** | **`1.00`** | **`0.500`** | **`5.61%`** | `76.62 -> 76.10` (`-0.68%`) | **`36.6 s`** | **`2265 MiB`** |
+| `1A` Full `bf16` | MEMIT×5 (L8–12, N=10) | `1.00` | `1.00` | `0.900` | `3.8–5.9%`/layer | `64.54 -> 65.53` (`+1.52%`) | `32.2 s` | `4081 MiB` |
+| `1B` `1A` -> NF4 round-trip | MEMIT×5 (L8–12) | `1.00` | `1.00` | `0.900` | — | — | — | — |
+| `1C` **4-bit + 5 Islands** | **IslandMEMIT (L8–12)** | **`1.00`** | **`1.00`** | **`0.900`** | **`3.7–5.9%`/layer** | `76.62 -> 76.84` (`+0.29%`) | **`34.6 s`** | **`2255 MiB`** |
+
+*Honest note on `1B` (NF4 round-trip)*: Under well-regularized `v0.3.0` edits (`ΔW ≈ 3.7–5.9%`), the coarse binary forced-choice metric (`logP(new) > logP(old)`) did not drop on `1B` (whereas an earlier unregularized `ΔW ≈ 12%` run saw ROME LS drop from `0.25` to `0.12`). We report `1B` as a neutral binary check rather than claiming NF4 destruction under every hyperparameter setting; the decisive proven win of `1C` is matching full `bf16` natively on a 4-bit backbone with **45% less VRAM** and zero LoRA bottleneck.
+
+### Experiment 2 — 8 GiB Overclock Validation (`Qwen3.5-4B`, Full `bf16` OOMs on 8 GiB)
+
+| Method (`4-bit NF4 + Islands`) | ES | PG | LS | `ΔW` Rel. Norm | PPL (`base=50.323`) | Time | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :--- | ---: | ---: |
+| **IslandROME (1 island L14, 18×1)** | **`1.00`** | **`0.917`** | **`0.722`** | `5.37%` | `50.588` (`+0.53%`) | `61.7 s` | `4470 MiB` |
+| **IslandMEMIT (5 islands L11–15, N=10)** | **`1.00`** | **`0.900`** | **`0.900`** | `2.67–5.04%`/layer | `50.155` (`-0.33%`) | `55.3 s` | `4415 MiB` |
+
+### `TailCacheRunner` Equivalence & Regime-Dependent Speedup (ROME Short Prompts vs Sentence Welding)
+
+- **Exact equivalence on ROME `delta` optimization**: `delta_max_abs_diff = 0.0`, `delta_cosine = 1.000000` on both `2B` and `4B`.
+- **Measured wall-clock speedup on short 6-prompt ROME**: **`1.20×`** on `2B` (`1.01 s -> 0.84 s`) and **`1.25×`** on `4B` (`2.58 s -> 2.07 s`) — smaller than the **`5.68×`** gain on 24-sequence Chinese sentence welding (`Section 2`) because short 6-prompt ROME fits comfortably inside 8 GiB VRAM (`4.4 GiB`, no WDDM spillover) and prefix capture amortizes over fewer/shorter steps.

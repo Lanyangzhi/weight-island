@@ -360,7 +360,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=22)
     ap.add_argument("--micro", type=int, default=2)
     ap.add_argument("--lr", type=float, default=0.04)
-    ap.add_argument("--target-loss", type=float, default=0.35, help="Lower -> more verbatim; 0.35-0.5 balances PPL <= ~2.5%")
+    ap.add_argument("--target-loss", type=float, default=0.35, help="Lower -> more verbatim; 0.35 gives ~+3.1%% PPL (use 0.8-1.0 for <=2.5%%)")
     ap.add_argument("--cache-dir", type=Path, default=Path("runs/npc_weld_cache"))
     ap.add_argument("--out", type=Path, default=Path("runs/rpg_npc_eval.json"))
     args = ap.parse_args()

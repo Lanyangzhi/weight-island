@@ -1,14 +1,18 @@
-"""PrecisionIsland: 4-bit NF4 frozen backbone + single-layer bf16 editable weight island.
+"""PrecisionIsland: 4-bit NF4 frozen backbone + single- or multi-layer bf16 editable islands.
 
-Loading strategy for consumer 8 GiB GPUs (e.g. 4B models):
-1. Read target layer's ``mlp.down_proj.weight`` (and optional vocab rows) into CPU memory
-   via ``safetensors_io`` **before** initializing ``bitsandbytes`` 4-bit quantization.
-   (Reading large shards after bnb initialization can trigger native crashes on Windows.)
+Algorithm-agnostic substrate for consumer 8 GiB GPUs (e.g., 4B models):
+1. Read one or more target layers' ``mlp.down_proj.weight`` (and optional vocab rows) into
+   CPU memory via ``safetensors_io`` **before** initializing ``bitsandbytes`` 4-bit
+   quantization. (Reading large shards after bnb initialization can trigger native crashes
+   on Windows.)
 2. Load the backbone in 4-bit NF4 (double quant, ``bf16`` compute) with ``lm_head`` kept
    unquantized (``llm_int8_skip_modules=["lm_head"]``).
-3. Replace ``layers[layer_idx].mlp.down_proj`` with a standard ``bf16`` ``nn.Linear``
-   initialized from the pre-read exact weights and keep an immutable CPU snapshot for
-   drift-free base-reset edits.
+3. Replace ``layers[L].mlp.down_proj`` for each island layer ``L`` with a native ``bf16``
+   ``nn.Linear`` initialized from the pre-read exact weights, and keep immutable CPU
+   snapshots for zero-drift rollback and base-reset editing.
+
+Supports both single-island editors (AnchorWeld, ROME, GlobalPriorShift) and multi-island
+batch editors (e.g., 5-layer MEMIT at ~235 MB extra VRAM on 4B models).
 """
 from __future__ import annotations
 
@@ -81,6 +85,17 @@ def make_bf16_linear(weight: torch.Tensor, device: str = "cuda") -> nn.Linear:
     return lin.to(device)
 
 
+def _normalize_layer_indices(layer_idx: int | None, layer_indices: int | Sequence[int] | None) -> tuple[int, ...]:
+    if layer_indices is not None:
+        if isinstance(layer_indices, int):
+            return (int(layer_indices),)
+        out = tuple(dict.fromkeys(int(i) for i in layer_indices))
+        if not out:
+            raise ValueError("layer_indices must not be empty")
+        return out
+    return (14 if layer_idx is None else int(layer_idx),)
+
+
 class PrecisionIsland:
     """Container holding a frozen CausalLM backbone and one or more editable ``bf16`` islands."""
 
@@ -102,15 +117,17 @@ class PrecisionIsland:
         self.quantized = quantized
         self.layers = get_backbone_layers(model)
         self.num_layers = len(self.layers)
-        self.default_layer = min(island_layers[0], self.num_layers - 2) if island_layers else min(14, self.num_layers - 2)
+        self.island_layers = tuple(i for i in island_layers if 0 <= i < self.num_layers)
+        if not self.island_layers:
+            self.island_layers = (min(14, self.num_layers - 2),)
+        self.default_layer = self.island_layers[0]
         self.snapshots: dict[int, torch.Tensor] = {}
 
         for p in self.model.parameters():
             p.requires_grad_(False)
 
-        for idx in island_layers:
-            if 0 <= idx < self.num_layers:
-                self.snapshot_layer(idx)
+        for idx in self.island_layers:
+            self.snapshot_layer(idx)
 
     @property
     def hidden_dim(self) -> int:
@@ -131,13 +148,18 @@ class PrecisionIsland:
         return w
 
     def reset_layer(self, layer_idx: int | None = None) -> None:
-        """Restore the editable layer exactly to its unmodified base snapshot (zero drift)."""
+        """Restore one editable island layer exactly to its unmodified base snapshot."""
         idx = self.default_layer if layer_idx is None else layer_idx
         if idx not in self.snapshots:
             raise KeyError(f"No base snapshot recorded for layer {idx}")
         mod = self.layers[idx].mlp.down_proj
         with torch.no_grad():
             mod.weight.copy_(self.snapshots[idx].to(device=mod.weight.device, dtype=mod.weight.dtype))
+
+    def reset_all_islands(self) -> None:
+        """Restore all mounted island layers cleanly to their base snapshots."""
+        for idx in self.snapshots:
+            self.reset_layer(idx)
 
     def apply_delta(self, delta_w: torch.Tensor, layer_idx: int | None = None, reset_first: bool = True) -> float:
         """Apply a weight delta ``[out, in]`` to the editable island and return relative L2 norm (%)."""
@@ -201,7 +223,8 @@ class PrecisionIsland:
     def from_pretrained(
         cls,
         model_dir: str | Path,
-        layer_idx: int = 14,
+        layer_idx: int | None = None,
+        layer_indices: int | Sequence[int] | None = None,
         quant_4bit: bool = True,
         device: str = "cuda",
         skip_modules: Sequence[str] = ("lm_head",),
@@ -209,13 +232,15 @@ class PrecisionIsland:
         offline: bool = True,
         verbose: bool = True,
     ) -> "PrecisionIsland":
-        """Load a Hugging Face model with an editable ``bf16`` island at ``layer_idx``.
+        """Load a Hugging Face model with one or more editable ``bf16`` islands.
 
         Args:
             model_dir: Local Hugging Face checkpoint directory.
-            layer_idx: Decoder layer whose ``mlp.down_proj`` is mounted in editable ``bf16``.
-            quant_4bit: If True, load backbone in 4-bit NF4 and graft the ``bf16`` island.
-                If False, load the full backbone in ``bf16`` (for >=24 GiB VRAM).
+            layer_idx: Single editable layer index (kept for backward compatibility; default 14).
+            layer_indices: Optional list/tuple of multiple island layer indices (e.g. ``(11, 12, 13, 14, 15)``
+                for multi-layer MEMIT). Overrides ``layer_idx`` if provided.
+            quant_4bit: If True, load backbone in 4-bit NF4 and graft the ``bf16`` island(s).
+                If False, load the full backbone in ``bf16`` (for >=24 GiB VRAM or small models).
             device: Target device (default ``"cuda"``; works for ROCm via PyTorch CUDA API).
             skip_modules: Modules excluded from 4-bit quantization (keep ``"lm_head"`` skipped).
             drop_vision_tower: Remove multimodal vision modules if present to save VRAM.
@@ -229,10 +254,13 @@ class PrecisionIsland:
         from transformers import AutoTokenizer
 
         model_dir = Path(model_dir)
+        targets = _normalize_layer_indices(layer_idx, layer_indices)
         t0 = time.time()
 
-        # Critical ordering: read raw bf16 island tensor BEFORE initializing bitsandbytes.
-        island_weight = read_down_proj_weight(model_dir, layer_idx) if quant_4bit else None
+        # Critical ordering: read all raw bf16 island tensors BEFORE initializing bitsandbytes.
+        island_weights: dict[int, torch.Tensor] = (
+            {idx: read_down_proj_weight(model_dir, idx) for idx in targets} if quant_4bit else {}
+        )
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
 
         load_kwargs: dict = dict(
@@ -275,8 +303,9 @@ class PrecisionIsland:
                 torch.cuda.empty_cache()
 
         layers = get_backbone_layers(model)
-        if quant_4bit and island_weight is not None:
-            layers[layer_idx].mlp.down_proj = make_bf16_linear(island_weight, device=device)
+        if quant_4bit:
+            for idx, w in island_weights.items():
+                layers[idx].mlp.down_proj = make_bf16_linear(w, device=device)
 
         instance = cls(
             model=model,
@@ -284,12 +313,13 @@ class PrecisionIsland:
             model_dir=model_dir,
             device=device,
             dtype=torch.bfloat16,
-            island_layers=(layer_idx,),
+            island_layers=targets,
             quantized=quant_4bit,
         )
 
         if verbose:
-            mode = f"4-bit NF4 + L{layer_idx} bf16 island" if quant_4bit else f"bf16 full (island L{layer_idx})"
+            layer_str = ",".join(f"L{i}" for i in targets)
+            mode = f"4-bit NF4 + [{layer_str}] bf16 island" if quant_4bit else f"bf16 full (islands [{layer_str}])"
             mem_info = ""
             if torch.cuda.is_available() and device.startswith("cuda"):
                 free, total = torch.cuda.mem_get_info()

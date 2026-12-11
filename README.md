@@ -1,6 +1,6 @@
 # WeightIsland
 
-**Lightweight single-layer native weight editing on consumer 8 GiB GPUs.**
+**Algorithm-agnostic 4-bit weight-editing runtime on consumer 8 GiB GPUs.**
 
 [中文文档 (README_CN.md)](README_CN.md) · [Benchmarks](docs/BENCHMARKS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
@@ -8,42 +8,60 @@
 
 ## Why WeightIsland?
 
-Standard model-editing frameworks (e.g., ROME / MEMIT in full `bf16`) either require high-VRAM datacenter GPUs or force an *"edit in fp16 -> re-quantize to 4-bit"* pipeline where small parameter updates get rounded away by NF4 quantization bins.
+Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precision `bf16` weights on high-VRAM GPUs. Running them on 4-bit `bitsandbytes` models either fails (packed `uint8` weights cannot be edited in place) or degrades sharply when forced into external LoRA subspaces.
 
-**WeightIsland** takes a practical engineering shortcut:
+**WeightIsland (v0.3)** separates the **hardware substrate** from the **editing algorithm**:
 
-1. **Frozen 4-bit NF4 Backbone + Single `bf16` Island (`PrecisionIsland`)**: Load a 4B LLM in 4-bit NF4 (~3.7 GiB peak VRAM on an 8 GiB consumer GPU), while keeping **one** target MLP projection (`layers[14].mlp.down_proj`, ~47 MB) mounted in native `bf16`. No post-edit re-quantization required.
-2. **Multi-Template Ridge Keys + Half-Backward Value Optimization (`AnchorWeld`)**: Extract entity-specific keys without gradients, then optimize a tiny low-rank value matrix `V` via autograd starting from the island layer (layers `0..13` stay frozen and compute zero gradients). Supports **arbitrary short natural-language sentences**, not just single-token class labels.
-3. **Drift-Free Base-Reset Window (`ResetWindow`)**: Re-solves active slots cleanly from an immutable `W_base` snapshot to support clean reversals, updates, and evictions without sequential weight drift.
-4. **Activation-Gated Recall Bridge (`GateBridge`)**: Calibrates a threshold on `max(a @ K)` to separate memorized entities (including same-suffix names like Chinese `王妈 / 李妈 / 刘妈`) from unseen controls (`陈妈`) before decoding.
-5. **Zero-Backprop Rank-1 Prior Shift (`GlobalPriorShift`)**: Shifts category-wide default attitude/reputation priors in one rank-1 outer product under a strict perplexity guard, composable underneath specific entity overrides.
-6. **Pure-Byte Safetensors Reader (`safetensors_io`)**: Reads exact tensors and vocabulary rows directly from `.safetensors` shards without triggering Windows `safetensors>=0.8` >4 GiB access violations or `bitsandbytes` load-order crashes.
+### Layer 1 — Reusable 4-Bit Editing Substrate
+1. **`PrecisionIsland` (1 to N `bf16` Islands on a 4-Bit NF4 Backbone)**: Load a 4B model in 4-bit NF4 while mounting **1–5 target MLP `down_proj` layers** (~47 MB each) in native `bf16`, with immutable CPU `W_base` snapshots for zero-drift rollback. Supports both single-layer editors (AnchorWeld, ROME) and multi-layer batch editors (5-layer MEMIT at ~235 MB extra VRAM).
+2. **`TailCacheRunner` (Model-Agnostic Prefix-Cached Tail Engine)**: Captures frozen layers `0..layer_idx-1` and architecture-specific masks/RoPE once via `register_forward_pre_hook(..., with_kwargs=True)`, then replays only `layers[layer_idx:] -> norm -> lm_head` during value optimization with **0.000e+00 numerical diff** (`cos = 1.000000`).
+3. **`safetensors_io` (Pure-Byte Tensor & Row Reader)**: Extracts exact `bf16` tensors and vocabulary rows before `bitsandbytes` initialization, bypassing Windows `safetensors>=0.8` >4 GiB access violations.
+
+### Layer 2 — Pluggable Editors Built on Top
+- **`IslandROME` & `IslandMEMIT`**: Classic single-layer ROME and 5-layer batch MEMIT with a fast exact **Woodbury** covariance solver (`cond(C + λI) <= 100`), KL essence preservation (`λ_KL = 0.0625`), and `TailCacheRunner`.
+- **`AnchorWeld`**: Covariance-free ridge-regression keys + half-backward autoregressive solver for **arbitrary multi-token natural-language sentences** (e.g., Chinese RPG NPC memories).
+- **`ResetWindow` & `GateBridge`**: Bounded priority/LRU slot cache for drift-free re-solves + activation-calibrated entity gate separating known entities (including same-suffix names like `王妈 / 李妈 / 刘妈`) from unseen controls (`陈妈`).
+- **`GlobalPriorShift`**: Zero-backprop rank-1 category prior shift under a perplexity ceiling, composable underneath specific entity overrides.
+
+---
+
+## Measured Proof of Algorithm Generality (v0.3, Single RTX 3070 8 GiB)
+
+Same-GPU controlled comparison on `Qwen3.5-2B` (18 pre-screened CounterFact-style facts, 10-fact batch for 5-layer MEMIT) and 8 GiB overclock validation on `Qwen3.5-4B` (where full `bf16` OOMs):
+
+| Model & Precision Arm | Method | Edit Success (ES) | Paraphrase Gen. (PG) | Locality (LS) | PPL Delta | Time | Peak VRAM |
+| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
+| `2B` Full `bf16` (gold ref) | ROME (L12) | `1.00` | `1.00` | `0.444` | `-0.36%` | `41.4 s` | `4089 MiB` |
+| `2B` **4-bit + 1 Island** | **IslandROME (L12)** | **`1.00`** | **`1.00`** | **`0.500`** | **`-0.68%`** | **`36.6 s`** | **`2265 MiB` (-45%)** |
+| `2B` Full `bf16` (gold ref) | MEMIT×5 (L8–12) | `1.00` | `1.00` | `0.900` | `+1.52%` | `32.2 s` | `4081 MiB` |
+| `2B` **4-bit + 5 Islands** | **IslandMEMIT (L8–12)** | **`1.00`** | **`1.00`** | **`0.900`** | **`+0.29%`** | **`34.6 s`** | **`2255 MiB` (-45%)** |
+| `4B` Full `bf16` | ROME / MEMIT | *OOM on 8 GiB* | — | — | — | — | > 9.3 GiB |
+| `4B` **4-bit + 1 Island** | **IslandROME (L14)** | **`1.00`** | **`0.917`** | **`0.722`** | **`+0.53%`** | **`61.7 s`** | **`4470 MiB`** |
+| `4B` **4-bit + 5 Islands** | **IslandMEMIT (L11–15, N=10)** | **`1.00`** | **`0.900`** | **`0.900`** | **`-0.33%`** | **`55.3 s`** | **`4415 MiB`** |
+
+*Takeaway*: On `2B`, `4-bit NF4 + PrecisionIsland` matches full-precision `bf16` ROME and 5-layer MEMIT point-for-point while cutting peak VRAM by **45%**. On `4B`, 5-layer MEMIT writes 10 facts simultaneously at `ES=1.00 / PG=0.90 / LS=0.90` with `-0.33%` PPL drift in **4.31 GiB** VRAM on a single 8 GiB GPU.
 
 ---
 
 ## Honest Hardware & Capability Boundaries
 
-WeightIsland is **not** an infinite-memory database and **not** a closed-form zero-backward editor for arbitrary sentences. Please check these measured limits before adopting:
-
-| Model | Precision Mode | Tested GPU | Peak VRAM | Editing Status | Typical Weld Time |
+| Model | Precision Mode | Tested GPU | Peak VRAM | Editing Status | Typical Edit Time |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Qwen3.5-0.8B / 2B** | Full `bf16` | RTX 3070 **8 GiB** | < 5 GiB | Supported | 7 – 15 s |
-| **Qwen3.5-4B** | **4-bit NF4 + L14 `bf16` island** | RTX 3070 **8 GiB** | **3.68 GiB** (binary) / **6.07 GiB** (8-sent tail-cache) | **Supported** | **32 – 38 s** (5.68× faster in v0.2) |
-| **Qwen3.5-9B** | 4-bit NF4 + L14 `bf16` island | RTX 3070 **8 GiB** | OOM (CPU offload reclaims only 0.11 GiB) | Not supported on 8 GiB | Needs >= 16 GiB |
-| **Qwen3.5-9B** | Full `bf16` | AMD **48 GiB** (ROCm) | ~22 GiB | **Supported** | 57 – 84 s (K=2..12) |
+| **Qwen3.5-0.8B / 2B** | Full `bf16` or 4-bit + Islands | RTX 3070 **8 GiB** | `2.3 – 4.1 GiB` | Supported | `7 – 41 s` |
+| **Qwen3.5-4B** | **4-bit NF4 + 1–5 `bf16` Islands** | RTX 3070 **8 GiB** | **`4.4 GiB`** (ROME/MEMIT) / **`6.1 GiB`** (8-sent AnchorWeld) | **Supported** | **`32 – 62 s`** |
+| **Qwen3.5-9B** | 4-bit NF4 + Island | RTX 3070 **8 GiB** | OOM (CPU offload reclaims only `0.11 GiB`) | Not supported on 8 GiB | Needs >= 16 GiB |
+| **Qwen3.5-9B** | Full `bf16` | AMD **48 GiB** (ROCm) | `~22 GiB` | **Supported** | `57 – 84 s` |
 | **Qwen3.5-27B** | Full `bf16` + offload | AMD **48 GiB** (ROCm) | OOM | Not supported | Needs >= 80 GiB |
 
-- **v0.2 Prefix-Cached Tail-Only Acceleration (`5.68×` speedup, `0.000e+00` diff)**:
-  - Key capture aborts forward execution immediately after `layer_idx` (`24.2 s -> 11.3 s`, **2.14×**).
-  - Value optimization caches frozen layers `0..layer_idx-1` once (`0.4 s`) and replays only `layers[layer_idx:] -> norm -> lm_head` during Adam (`192.3 s -> 26.4 s`, **7.28×**), cutting peak sentence-weld VRAM by **1.94 GiB** (`8008 -> 6073 MiB`) with **bit-for-bit identical** logits, gradients, `ΔW`, PPL, and decoded sentences.
-- **Empirical capacity rule of thumb & ceiling**: Following standard linear associative-memory SNR scaling (a practical rule of thumb with an empirically fitted constant `α`, not a new theoretical theorem), single-layer recall across `2B` and `9B` fits:
+- **Honest `TailCacheRunner` speedup regimes**:
+  - **24-sequence full-sentence welding (`AnchorWeld` on 4B)**: **`5.68×`** total speedup (`216.5 s -> 38.1 s`) and **`-1.94 GiB`** peak VRAM (`8008 -> 6073 MiB`), because caching eliminated Windows WDDM VRAM spillover.
+  - **Short 6-prompt ROME optimization (4B / 2B, already fits in VRAM)**: **`1.25×`** (4B, `2.58 s -> 2.07 s`) / **`1.20×`** (2B) with exact `0.000e+00` diff (`cos = 1.000000`), since prefix capture amortizes over fewer short prompts and tail layers are ~half the network.
+- **Empirical capacity rule of thumb & ceiling**: Following standard linear associative-memory SNR scaling (a practical rule of thumb with an empirically fitted constant `α`, not a new theoretical theorem), single-layer binary recall across `2B` and `9B` fits:
   $$\text{margin}(n) \approx \alpha \sqrt{\frac{d_{\text{inter}}}{n - 1}}, \qquad n_{\text{reliable}} \approx d_{\text{inter}} \cdot \left(\frac{\alpha}{2}\right)^2$$
-  - **Measured**: `2B` (`inter=6144`, `α≈0.116` -> predicted `~21`, measured `16/16` at 100%, `31/32` at 97%); `9B` (`inter=12288`, `α≈0.167` -> predicted `~86`, measured `62/64` at 97%, `73/96` at 76%).
-  - **Formula extrapolation (untested upper estimates)**: `4B` (`inter=9216`) maps to ~`45–65` single-layer slots; `27B/32B`-class dense models (`inter≈17k–25k`) extrapolate to ~`120–180` single-layer slots (and ~`2–3×` with explicit key orthogonalization, bounded by the effective activation subspace `d90–d99`). Single-layer editing tops out in the **tens to low hundreds**, not millions — use RAG for bulk knowledge and WeightIsland for prompt-free active working memory.
-- **Why single-layer instead of editing every MLP layer?**
-  - We benchmarked naive sequential 4-layer sharding (`L6, L10, L14, L18`, 16 items/layer = 64 total on `2B`) and got **48/64 (75%)** vs **45/64 (70%)** in a single layer — independent writes across layers interfere along the shared residual stream rather than multiplying capacity by layer count.
-  - **Joint multi-layer optimization** (optimizing all layers' values together under one loss) has **not** yet been benchmarked here and remains open future work. Note also that on 8 GiB consumer GPUs, unquantizing every MLP `down_proj` to `bf16` and backpropagating all the way to Layer 0 would defeat the 4-bit VRAM savings of a single-layer island.
-- **Backward requirement**: Because arbitrary multi-token sentence optimization passes gradients through the **tail layers** (`layer_idx..end`), activation VRAM scales with tail depth and `--micro` batch size.
+  - **Measured**: `2B` (`inter=6144`, `α≈0.116` -> `~21`, measured `16/16` 100%, `31/32` 97%); `9B` (`inter=12288`, `α≈0.167` -> `~86`, measured `62/64` 97%, `73/96` 76%).
+  - **Formula extrapolation (untested)**: `4B` (`inter=9216`) ~`45–65` single-layer slots; `27B/32B`-class dense models (`inter≈17k–25k`) ~`120–180` slots (~`2–3×` with explicit key orthogonalization, bounded by effective subspace `d90–d99`). Use RAG for thousands of documents; use WeightIsland for prompt-free active working memory.
+- **Multi-layer trade-off**: Naive sequential independent writes across 4 layers (`L6, L10, L14, L18` on `2B`) did *not* multiply capacity (`48/64 = 75%` vs `45/64 = 70%` single-layer), whereas **coupled residual-distributed MEMIT across 5 adjacent islands** cleanly achieved `ES=1.00 / PG=0.90 / LS=0.90` with `-0.33%` PPL on 4B.
+- **Model coverage**: Code is architecture-agnostic; empirical benchmarks to date are on **Qwen3.5** dense checkpoints (`0.8B / 2B / 4B / 9B`).
 
 ---
 
@@ -55,44 +73,46 @@ cd weight-island
 pip install -e ".[quant]"
 ```
 
-> **Offline / Restricted Proxy Tip**: `PrecisionIsland.from_pretrained(..., offline=True)` automatically sets `HF_HUB_OFFLINE=1` and passes `use_kernels=False` for `transformers>=5.x` compatibility. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for Windows-specific notes.
+> **Offline / Windows Notes**: `PrecisionIsland.from_pretrained(..., offline=True)` sets `HF_HUB_OFFLINE=1` and `use_kernels=False` automatically. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for Windows `safetensors` and `bitsandbytes` notes.
 
 ---
 
 ## Quick Start
 
-### 1. Minimal Fact Editing (Python / CLI)
+### 1. Classic ROME & 5-Layer MEMIT on 8 GiB GPU
+
+```bash
+python -m benchmarks.rome_memit_benchmark --model-4b /path/to/Qwen3.5-4B --out runs/rome_memit_4b.json
+```
+
+### 2. Minimal Natural-Language Fact Editing
 
 ```bash
 python examples/quickstart_fact_edit.py --model-dir /path/to/Qwen3.5-4B
 ```
 
-### 2. Companion RPG NPC Demo (Chinese Natural-Language Sentences)
-
-Run the 4-stage blind evaluation suite (8 sentences + same-suffix `王妈/李妈/刘妈` vs held-out `陈妈` + world reversal + PPL):
+### 3. Companion RPG NPC Demo (Chinese Natural-Language Sentences)
 
 ```bash
+# Full 4-stage blind evaluation (8 sentences + same-suffix 王妈/李妈/刘妈 vs held-out 陈妈 + reversal + PPL)
 python examples/rpg_npc_demo.py --model-dir /path/to/Qwen3.5-4B --eval
-```
 
-Launch interactive terminal chat with live `/remember <entity> <sentence>` editing:
-
-```bash
+# Interactive terminal chat with live `/remember <entity> <sentence>`
 python examples/rpg_npc_demo.py --model-dir /path/to/Qwen3.5-4B --chat
 ```
 
-### 3. Rank-1 Global Prior Shift Demo (Zero Backprop Prior + Entity Overrides)
+### 4. Rank-1 Global Prior Shift Demo (Zero Backprop Prior + Entity Overrides)
 
 ```bash
 python examples/global_prior_shift_demo.py --model-dir /path/to/Qwen3.5-4B
 ```
 
-### 4. Reproducing Capacity & Subspace Benchmarks
+### 5. Hardware Check, Capacity & Subspace Benchmarks
 
 ```bash
 python benchmarks/hw_check.py
-python -m benchmarks.capacity_sweep --model-dir /path/to/Qwen3.5-2B-Base --ks 8,16,32,64 --bf16
-python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B-Base --bf16
+python -m benchmarks.capacity_sweep --model-dir /path/to/Qwen3.5-2B --ks 8,16,32,64 --bf16
+python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B --bf16
 ```
 
 ---
@@ -102,8 +122,10 @@ python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B-Base --bf16
 ```text
 src/weight_island/
 ├── safetensors_io.py   # Pure-byte shard header, tensor, and row reader (>4 GiB Windows safe)
-├── island.py           # PrecisionIsland: 4-bit NF4 base + bf16 MLP down_proj island + W_base snapshot
-├── anchor_weld.py      # AnchorWeld: early-stop ridge keys + prefix-cached tail-only V solver
+├── island.py           # PrecisionIsland: 4-bit NF4 base + 1..N bf16 MLP islands + W_base snapshots
+├── tail_cache.py       # TailCacheRunner: model-agnostic prefix-cached tail forward/backward engine
+├── rome_memit.py       # IslandROME & IslandMEMIT: Woodbury covariance + KL guard + TailCacheRunner
+├── anchor_weld.py      # AnchorWeld: covariance-free ridge keys + natural-language sentence solver
 ├── reset_window.py     # ResetWindow: bounded priority/LRU slot cache for drift-free re-solves
 ├── gate_bridge.py      # GateBridge: activation-calibrated gate separating known vs unseen entities
 └── prior_shift.py      # GlobalPriorShift: zero-backprop rank-1 category prior shift with PPL guard
@@ -111,29 +133,13 @@ src/weight_island/
 
 ---
 
-## Highlights from Measured Benchmarks
-
-Full tables, capacity-law derivations, and negative results are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
-
-- **Natural-language Chinese RPG NPC (4B, 4-bit + L14 island, RTX 3070 8 GiB)**:
-  - **38.1 s** total weld time at `target_loss=0.08` (**5.68×** faster than full-forward `216.5 s`; **32.3 s** at `target_loss=0.35`), peak VRAM **6073 MiB** (`-1935 MiB`).
-  - **8/8** memorized entities triggered (5/8 verbatim, 3/8 semantic paraphrase at `0.08`; 4/8 verbatim + 4/8 paraphrase at `0.35`).
-  - **0/4** false triggers on held-out controls — unseen same-suffix `陈妈` scored `0.491` vs auto-calibrated gate `0.775` (37% below threshold), while `王妈 / 李妈 / 刘妈` all scored `0.923 – 1.016`.
-- **Single-layer capacity scaling**:
-  - `2B`: `16/16` (100%) -> `31/32` (97%) -> `45/64` (70%).
-  - `9B`: `31/32` (97%) -> `62/64` (97%, PPL `-0.91%`) -> `73/96` (76%).
-- **Rank-1 `GlobalPriorShift` (4B, 4-bit + L14 island)**:
-  - Shifted unseen category probes from `0/8` to `6/8` positive with pure rank-1 update and PPL within `±1.5%`, zero prompt tokens.
-
----
-
 ## Main Contributors
 
 This project is an **Auto Research** project. The main contributors are:
 
-- **Gemini 4 Argon & Neon** — architecture design, algorithm audit, tail-cache refactoring, and documentation
+- **Gemini 4 Argon & Neon** — architecture design, algorithm audit, multi-island / TailCache / Woodbury refactoring, and documentation
 - **GPT 6.2 Astra (family)** — ridge-key / value-space weight-editing methodology and scaling probes
-- **DeepSeek v4.1 Flash** — local GPU engineering, Windows/ROCm debugging, and full benchmark execution
+- **DeepSeek v4.1 Flash** — local GPU engineering, Windows/ROCm debugging, independent code audit, and full benchmark execution
 
 ---
 

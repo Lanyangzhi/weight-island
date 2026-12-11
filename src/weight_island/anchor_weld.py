@@ -28,10 +28,7 @@ import torch
 import torch.nn.functional as F
 
 from .island import PrecisionIsland
-
-
-class _StopForward(Exception):
-    """Internal control-flow signal to abort forward passes right after the target layer."""
+from .tail_cache import TailCacheRunner, _StopForward
 
 
 def find_entity_token_pos(tokenizer, prompt: str, entity: str) -> int:
@@ -95,44 +92,6 @@ def pack_sentence_batch(
         torch.tensor(lbl_rows, dtype=torch.long, device=device),
         keep,
     )
-
-
-def _detach_value(val):
-    """Recursively detach tensors in captured layer kwargs without duplicating shared buffers."""
-    if isinstance(val, torch.Tensor):
-        return val.detach()
-    if isinstance(val, tuple):
-        return tuple(_detach_value(v) for v in val)
-    if isinstance(val, list):
-        return [_detach_value(v) for v in val]
-    if isinstance(val, dict):
-        return {k: _detach_value(v) for k, v in val.items()}
-    return val
-
-
-def _resolve_tail_heads(model):
-    """Locate ``(final_norm, lm_head)`` across standard HF CausalLM / VLM wrappers."""
-    inner = getattr(model, "model", None)
-    if inner is not None:
-        lm = getattr(inner, "language_model", None)
-        body = lm if (lm is not None and hasattr(lm, "norm")) else inner
-    else:
-        body = model
-    final_norm = getattr(body, "norm", None) or getattr(body, "final_layernorm", None)
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is None and hasattr(model, "get_output_embeddings"):
-        lm_head = model.get_output_embeddings()
-    if final_norm is None or lm_head is None:
-        return None, None
-    return final_norm, lm_head
-
-
-@dataclass
-class _TailChunk:
-    """Cached prefix output and exact per-layer kwargs for one micro-batch."""
-
-    hidden_in: torch.Tensor
-    layer_kwargs: list[dict]
 
 
 @dataclass
@@ -217,92 +176,6 @@ class AnchorWeld:
         mat = torch.cat(buf, dim=0).double()
         q, _ = torch.linalg.qr(mat.T, mode="reduced")
         return q
-
-    def _build_tail_cache(
-        self,
-        ids: torch.Tensor,
-        mask: torch.Tensor,
-        micro_batch: int,
-    ) -> tuple[list[_TailChunk], object, object] | None:
-        """Capture exact ``layers[layer_idx]`` input and per-layer kwargs once under ``no_grad``.
-
-        Model-agnostic: lets Hugging Face's native ``forward()`` build all architecture-specific
-        masks (e.g., hybrid linear/full attention masks on Qwen3.5) and rotary embeddings, then
-        replays only ``layers[layer_idx:] -> final_norm -> lm_head`` during value optimization.
-        """
-        final_norm, lm_head = _resolve_tail_heads(self.island.model)
-        if final_norm is None or lm_head is None:
-            return None
-
-        tail_layers = self.island.layers[self.layer_idx :]
-        n_total = len(ids)
-        mb = max(1, micro_batch)
-        chunks: list[_TailChunk] = []
-
-        for s0 in range(0, n_total, mb):
-            sl = slice(s0, min(s0 + mb, n_total))
-            pos_ids = (mask[sl].cumsum(-1) - 1).clamp_min(0)
-            captured_in: list[torch.Tensor] = []
-            captured_kw: list[dict | None] = [None] * len(tail_layers)
-            hooks = []
-
-            def make_pre_hook(rel_idx: int):
-                def _pre(_mod, args, kwargs):
-                    if rel_idx == 0:
-                        h_tensor = args[0] if args else kwargs["hidden_states"]
-                        captured_in.append(h_tensor.detach())
-                    kw_clean = {}
-                    for k, v in kwargs.items():
-                        if k == "hidden_states":
-                            continue
-                        if k == "past_key_values":
-                            kw_clean[k] = None
-                        elif k == "use_cache":
-                            kw_clean[k] = False
-                        else:
-                            kw_clean[k] = _detach_value(v)
-                    captured_kw[rel_idx] = kw_clean
-
-                return _pre
-
-            try:
-                for rel_idx, layer in enumerate(tail_layers):
-                    hooks.append(layer.register_forward_pre_hook(make_pre_hook(rel_idx), with_kwargs=True))
-                with torch.no_grad():
-                    self.island.model(
-                        input_ids=ids[sl],
-                        attention_mask=mask[sl],
-                        position_ids=pos_ids,
-                        logits_to_keep=1,
-                        use_cache=False,
-                    )
-            except Exception:
-                return None
-            finally:
-                for h in hooks:
-                    h.remove()
-
-            if not captured_in or any(k is None for k in captured_kw):
-                return None
-            chunks.append(_TailChunk(hidden_in=captured_in[0], layer_kwargs=captured_kw))  # type: ignore[arg-type]
-
-        return chunks, final_norm, lm_head
-
-    def _run_tail_logits(
-        self,
-        chunk: _TailChunk,
-        final_norm,
-        lm_head,
-        keep: int,
-    ) -> torch.Tensor:
-        """Execute only ``layers[layer_idx:] -> final_norm -> lm_head`` on the last ``keep`` tokens."""
-        h = chunk.hidden_in
-        for layer, kw in zip(self.island.layers[self.layer_idx :], chunk.layer_kwargs):
-            out = layer(h, **kw)
-            h = out[0] if isinstance(out, tuple) else out
-        h = final_norm(h)
-        h_slice = h[:, -keep:, :] if keep > 0 else h
-        return lm_head(h_slice).float()
 
     def solve_ridge_keys(
         self,
@@ -437,9 +310,9 @@ class AnchorWeld:
         ids, mask, labels, keep = pack_sentence_batch(self.island.tok, pairs, device=self.island.device)
 
         t_prefix0 = time.time()
-        tail_bundle = self._build_tail_cache(ids, mask, micro_batch) if use_tail_cache else None
-        t_prefix = round(time.time() - t_prefix0, 2) if tail_bundle is not None else 0.0
-        mode_tag = f"tail-cache ({t_prefix}s)" if tail_bundle is not None else "full-forward"
+        tail_runner = TailCacheRunner.build(self.island, self.layer_idx, ids, mask, micro_batch) if use_tail_cache else None
+        t_prefix = round(time.time() - t_prefix0, 2) if tail_runner is not None else 0.0
+        mode_tag = f"tail-cache ({t_prefix}s)" if tail_runner is not None else "full-forward"
 
         if verbose:
             warm_note = f", warm-started {warm_hits}/{len(entities)}" if warm_hits else ""
@@ -465,9 +338,8 @@ class AnchorWeld:
                 tot_loss = 0.0
                 for chunk_i, s0 in enumerate(range(0, n_total, mb)):
                     sl = slice(s0, min(s0 + mb, n_total))
-                    if tail_bundle is not None:
-                        chunks, final_norm, lm_head = tail_bundle
-                        logits = self._run_tail_logits(chunks[chunk_i], final_norm, lm_head, keep)
+                    if tail_runner is not None:
+                        logits = tail_runner.forward_logits(chunk_i, keep=keep)
                     else:
                         pos_ids = (mask[sl].cumsum(-1) - 1).clamp_min(0)
                         out = self.island.model(
@@ -506,7 +378,7 @@ class AnchorWeld:
             "seconds": round(time.time() - t0, 1),
             "key_seconds": round(t_key, 1),
             "prefix_seconds": t_prefix,
-            "tail_cache": tail_bundle is not None,
+            "tail_cache": tail_runner is not None,
             "loss": round(avg_loss, 4),
             "updates": step_idx + 1,
             "rel_norm_pct": round(float(delta_w.norm() / w0.norm().clamp_min(1e-8) * 100.0), 2),
@@ -613,7 +485,7 @@ class AnchorWeld:
         )
         labs = torch.tensor([label_pair.index(outcomes[ent]) for _, ent in examples], device=self.island.device)
 
-        tail_bundle = self._build_tail_cache(ids, mask, micro_batch) if use_tail_cache else None
+        tail_runner = TailCacheRunner.build(self.island, self.layer_idx, ids, mask, micro_batch) if use_tail_cache else None
 
         opt = torch.optim.Adam([values], lr=lr)
         hook = mod.register_forward_hook(apply_hook)
@@ -627,9 +499,8 @@ class AnchorWeld:
                 min_margin = 1e9
                 for chunk_i, s0 in enumerate(range(0, n_total, mb)):
                     sl = slice(s0, min(s0 + mb, n_total))
-                    if tail_bundle is not None:
-                        chunks, final_norm, lm_head = tail_bundle
-                        logits = self._run_tail_logits(chunks[chunk_i], final_norm, lm_head, keep=1)
+                    if tail_runner is not None:
+                        logits = tail_runner.forward_logits(chunk_i, keep=1)
                         scores = logits[:, -1].gather(1, pids[sl])
                     else:
                         pos_ids = (mask[sl].cumsum(-1) - 1).clamp_min(0)
@@ -657,7 +528,7 @@ class AnchorWeld:
         sv = torch.linalg.svdvals(delta_w)
         metrics = {
             "seconds": round(time.time() - t0, 1),
-            "tail_cache": tail_bundle is not None,
+            "tail_cache": tail_runner is not None,
             "min_margin": round(min_margin, 3),
             "rel_norm_pct": round(float(delta_w.norm() / w0.norm().clamp_min(1e-8) * 100.0), 2),
             "rank": int((sv > sv[0] * 1e-3).sum()) if sv.numel() and sv[0] > 0 else 0,

@@ -10,8 +10,9 @@ from typing import Sequence
 
 import torch
 
-from .anchor_weld import AnchorWeld, _StopForward, find_entity_token_pos
+from .anchor_weld import AnchorWeld, find_entity_token_pos
 from .island import PrecisionIsland
+from .tail_cache import _StopForward
 
 
 def detect_entities(text: str, candidates: Sequence[str], alias_tail_len: int = 2) -> list[str]:
