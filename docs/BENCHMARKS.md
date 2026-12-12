@@ -177,3 +177,20 @@ Controlled 3×3 sweep via `benchmarks/cov_locality_sweep.py` on `Qwen3.5-2B` (`4
 - **ES / PG / PPL across all 9 grid points**: `ES = 1.000`, `PG = 1.000`, last-edit PPL `74.85 – 76.06` (`base = 75.855`, within `±0.3%`).
 - **Key finding (dual bottleneck)**: Neither increasing `T` alone (`1.5k -> 50k` at `cond=100`: `0.444 -> 0.500`) nor relaxing `cond` alone (`100 -> 5000` at `T=1.5k < d_inter`: `0.444 -> 0.444`) is sufficient. Relaxing **both** simultaneously lifts 2B single-layer ROME `LS` from **`0.444` → `0.667`** (+22.3 pp, +50% relative) without degrading PPL, though single-layer ROME on 2B still trails 5-layer `IslandMEMIT` (`LS = 0.900`).
 
+---
+
+## 9. Scaling Up to 27B on a Single 48 GiB AMD GPU (`Qwen3.5-27B`, ROCm 7.2)
+
+Measured on **AMD Radeon Pro W7900D (48 GiB)** (`torch 2.10.0+rocm7.2.4`, `transformers 5.27.1`, `bitsandbytes 0.51.0`), where full `bf16` `Qwen3.5-27B` (`55.6 GiB` weights) OOMed across all 4 settings. Mounting **4-bit NF4 + 5 `bf16` islands (`L24–L28` out of 64 layers, `hidden=5120`, `inter=17408`)** with `drop_vision_tower=True`:
+
+| Method (`4-bit NF4 + Islands`) | ES | PG | LS | `ΔW` Rel. Norm | PPL (`base=49.076`) | Time | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :--- | ---: | ---: |
+| **IslandROME (1 island L28, 18×1)** | **`1.000`** | **`0.833`** | **`0.944`** | `3.48%` | `49.326` (`+0.51%`) | `168.9 s` | **`21954 MiB`** (`21.44 GiB`) |
+| **IslandMEMIT (5 islands L24–28, N=10)** | **`1.000`** | **`0.900`** | **`1.000`** | `1.78–3.17%`/layer | `49.290` (`+0.44%`) | `169.8 s` | **`21954 MiB`** (`21.44 GiB`) |
+
+- **Model load & headroom**: `62.7 s`, leaving **`29.85 / 47.98 GiB`** free VRAM (peak `21.44 GiB`, fitting inside a 24–48 GiB single-GPU envelope).
+- **`TailCacheRunner` A/B on 27B (`L28`)**: `delta_max_abs_diff = 0.00e+00`, `delta_cosine = 1.000000`, wall-clock speedup **`1.44×`** (`6.14 s -> 4.27 s`).
+- **Lossless `.safetensors` patch**: `170.0 MB` for one 27B island layer, bit-exact restoration (`torch.equal == True`).
+- **Locality scaling with `d_inter`**: Under the exact same default 90-sentence covariance (`cond <= 100`), single-layer ROME `LS` scales cleanly with MLP width: `0.500 (2B, inter=6144)` → `0.722 (4B, inter=9216)` → **`0.944 (27B, inter=17408)`**.
+
+

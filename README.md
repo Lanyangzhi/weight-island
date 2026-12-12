@@ -27,9 +27,9 @@ Standard locate-and-edit frameworks (ROME / MEMIT / EasyEdit) assume full-precis
 
 ---
 
-## Small-Scale ROME & MEMIT Feasibility Check (v0.3, Single RTX 3070 8 GiB)
+## Small-Scale ROME & MEMIT Feasibility Check (v0.3, 8 GiB CUDA & 48 GiB ROCm)
 
-Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFact-style facts, 10-fact batch for 5-layer MEMIT, binary forced-choice scoring) and 8 GiB validation on `Qwen3.5-4B` (where full `bf16` OOMs):
+Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFact-style facts, 10-fact batch for 5-layer MEMIT, binary forced-choice scoring), 8 GiB validation on `Qwen3.5-4B` (RTX 3070 8 GiB, where full `bf16` OOMs), and **48 GiB validation on `Qwen3.5-27B` (AMD Radeon Pro W7900D 48 GiB, ROCm 7.2, where full `bf16` at 55.6 GB OOMs)**:
 
 | Model & Precision Arm | Method | Edit Success (ES) | Paraphrase Gen. (PG) | Locality (LS) | PPL Delta | Time | Peak VRAM |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: |
@@ -40,11 +40,14 @@ Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFa
 | `4B` Full `bf16` | ROME / MEMIT | *OOM on 8 GiB* | — | — | — | — | > 9.3 GiB |
 | `4B` **4-bit + 1 Island** | **IslandROME (L14, n=18)** | **`1.00`** | **`0.917`** | **`0.722`** | **`+0.53%`** | **`61.7 s`** | **`4470 MiB`** |
 | `4B` **4-bit + 5 Islands** | **IslandMEMIT (L11–15, n=10)** | **`1.00`** | **`0.900`** | **`0.900`** | **`-0.33%`** | **`55.3 s`** | **`4415 MiB`** |
+| `27B` Full `bf16` | ROME / MEMIT | *OOM on 48 GiB* | — | — | — | — | > 55.6 GiB |
+| `27B` **4-bit + 1 Island** | **IslandROME (L28, n=18)** | **`1.00`** | **`0.833`** | **`0.944`** | **`+0.51%`** | **`168.9 s`** | **`21954 MiB`** |
+| `27B` **4-bit + 5 Islands** | **IslandMEMIT (L24–28, n=10)** | **`1.00`** | **`0.900`** | **`1.000`** | **`+0.44%`** | **`169.8 s`** | **`21954 MiB`** |
 
 *Caveats & honest interpretation*:
 - This is a **small-sample feasibility check** (`n=18` ROME, `n=10` MEMIT, binary old-vs-new scoring), not a full-scale CounterFact statistical benchmark.
-- **Why was 2B single-layer ROME `LS` only `0.44–0.50`?** Tested empirically via `benchmarks/cov_locality_sweep.py` on `Qwen3.5-2B` (4-bit + L10 island, `n=18`, WikiText-2, `2226 MiB` peak VRAM): both corpus size (`T < d_inter=6144`) and tight condition-number capping (`cond <= 100`) were simultaneously binding. Raising `T` alone (`1.5k -> 50k` at `cond=100`) barely moved `LS` (`0.444 -> 0.500`), and relaxing `cond` alone (`100 -> 5000` at `T=1.5k`) stayed at `0.444`; relaxing **both** (`T=50k`, `ridge=0.01`, `cond=5000`, `28.9 s` streaming / `0.7 s` cached) lifted `LS` from **`0.444` → `0.667`** (+22.3 pp, `ES=1.00 / PG=1.00`, PPL `75.86 -> 75.69`). Even so, 2B single-layer ROME still trails 5-layer `IslandMEMIT` (`LS=0.900`), confirming that distributing edits across multiple layers gives stronger locality on small models.
-- On `4B`, 5-layer MEMIT runs 10 simultaneous edits in **4.31 GiB** VRAM on an 8 GiB consumer GPU (`ES=1.00 / PG=0.90 / LS=0.90`, PPL `-0.33%`), and edits can be persisted losslessly via `island.save_patch("edit.safetensors")` / `island.load_patch("edit.safetensors")`.
+- **Why was 2B single-layer ROME `LS` only `0.44–0.50`?** Two findings together explain it: (1) on `2B` (`d_inter=6144`), our 3×3 sweep via `benchmarks/cov_locality_sweep.py` (WikiText-2, `2226 MiB` peak VRAM) showed small corpus (`T < d_inter`) and tight capping (`cond <= 100`) were simultaneously binding — relaxing **both** (`T=50k`, `ridge=0.01`, `cond=5000`, `28.9 s` streaming / `0.7 s` cached) lifted `LS` from **`0.444` → `0.667`** (+22.3 pp, `ES=1.00 / PG=1.00`, PPL `75.86 -> 75.69`); (2) wider MLP models suffer far less geometric crowding even under the exact same 90-sentence default covariance, lifting single-layer ROME `LS` from **`0.500 (2B)` → `0.722 (4B)` → `0.944 (27B)`** (`ΔW = 3.48%`).
+- Across both tiers, 5-layer `IslandMEMIT` achieves strong locality (**`0.900` on 4B in `4.31 GiB`**; **`1.000` on 27B in `21.44 GiB`** on AMD ROCm 7.2, small enough to fit inside a single 24–48 GiB GPU!), and edits persist losslessly via `island.save_patch("edit.safetensors")` / `island.load_patch("edit.safetensors")` (`170 MB` per 27B layer, bit-exact `0.0` diff).
 
 ---
 
@@ -56,17 +59,18 @@ Controlled **small-scale** comparison on `Qwen3.5-2B` (18 pre-screened CounterFa
 | **Qwen3.5-4B** | **4-bit NF4 + 1–5 `bf16` Islands** | RTX 3070 **8 GiB** | **`4.4 GiB`** (ROME/MEMIT) / **`6.1 GiB`** (8-sent AnchorWeld) | **Supported** | **`32 – 62 s`** |
 | **Qwen3.5-9B** | 4-bit NF4 + Island | RTX 3070 **8 GiB** | OOM (CPU offload reclaims only `0.11 GiB`) | Not supported on 8 GiB | Needs >= 16 GiB |
 | **Qwen3.5-9B** | Full `bf16` | AMD **48 GiB** (ROCm) | `~22 GiB` | **Supported** | `57 – 84 s` |
-| **Qwen3.5-27B** | Full `bf16` + offload | AMD **48 GiB** (ROCm) | OOM | Not supported | Needs >= 80 GiB |
+| **Qwen3.5-27B** | Full `bf16` + offload | AMD **48 GiB** (ROCm) | OOM (55.6 GiB weights) | Full `bf16` OOM on 48 GiB | Needs >= 80 GiB (`bf16`) |
+| **Qwen3.5-27B** | **4-bit NF4 + 1–5 `bf16` Islands** | **AMD W7900D 48 GiB (ROCm 7.2)** | **`21.44 GiB`** (`21954 MiB`) | **Supported** | **`169 – 170 s`** (18×ROME / 10×MEMIT) |
 
 - **Honest `TailCacheRunner` speedup regimes**:
   - **24-sequence full-sentence welding (`AnchorWeld` on 4B)**: **`5.68×`** total speedup (`216.5 s -> 38.1 s`) and **`-1.94 GiB`** peak VRAM (`8008 -> 6073 MiB`), because caching eliminated Windows WDDM VRAM spillover.
-  - **Short 6-prompt ROME optimization (4B / 2B, already fits in VRAM)**: **`1.25×`** (4B, `2.58 s -> 2.07 s`) / **`1.20×`** (2B) with exact `0.000e+00` diff (`cos = 1.000000`), since prefix capture amortizes over fewer short prompts and tail layers are ~half the network.
+  - **Short 6-prompt ROME optimization (already fits in VRAM)**: **`1.20×`** (2B), **`1.25×`** (4B, `2.58 s -> 2.07 s`), and **`1.44×`** (27B on ROCm 7.2, `6.14 s -> 4.27 s`), all with exact `0.000e+00` diff (`cos = 1.000000`).
 - **Empirical capacity rule of thumb & ceiling**: Following standard linear associative-memory SNR scaling (a practical rule of thumb with an empirically fitted constant `α`, not a new theoretical theorem), single-layer binary recall across `2B` and `9B` fits:
   $$\text{margin}(n) \approx \alpha \sqrt{\frac{d_{\text{inter}}}{n - 1}}, \qquad n_{\text{reliable}} \approx d_{\text{inter}} \cdot \left(\frac{\alpha}{2}\right)^2$$
   - **Measured**: `2B` (`inter=6144`, `α≈0.116` -> `~21`, measured `16/16` 100%, `31/32` 97%); `9B` (`inter=12288`, `α≈0.167` -> `~86`, measured `62/64` 97%, `73/96` 76%).
-  - **Formula extrapolation (untested)**: `4B` (`inter=9216`) ~`45–65` single-layer slots; `27B/32B`-class dense models (`inter≈17k–25k`) ~`120–180` slots (~`2–3×` with explicit key orthogonalization, bounded by effective subspace `d90–d99`). Use RAG for thousands of documents; use WeightIsland for prompt-free active working memory.
-- **Multi-layer trade-off**: Naive sequential independent writes across 4 layers (`L6, L10, L14, L18` on `2B`) did *not* multiply capacity (`48/64 = 75%` vs `45/64 = 70%` single-layer), whereas **coupled residual-distributed MEMIT across 5 adjacent islands** cleanly achieved `ES=1.00 / PG=0.90 / LS=0.90` with `-0.33%` PPL on 4B.
-- **Model coverage**: Code is architecture-agnostic; empirical benchmarks to date are on **Qwen3.5** dense checkpoints (`0.8B / 2B / 4B / 9B`).
+  - **Formula extrapolation (untested on Base)**: `4B` (`inter=9216`) ~`45–65` single-layer slots; `27B/32B`-class dense models (`inter≈17k–25k`) ~`120–180` slots (~`2–3×` with explicit key orthogonalization, bounded by effective subspace `d90–d99`). Use RAG for thousands of documents; use WeightIsland for prompt-free active working memory.
+- **Multi-layer trade-off**: Naive sequential independent writes across 4 layers (`L6, L10, L14, L18` on `2B`) did *not* multiply capacity (`48/64 = 75%` vs `45/64 = 70%` single-layer), whereas **coupled residual-distributed MEMIT across 5 adjacent islands** cleanly achieved `ES=1.00 / PG=0.90 / LS=0.90` on 4B and `ES=1.00 / PG=0.90 / LS=1.00` on 27B.
+- **Model coverage**: Code is architecture-agnostic; empirical benchmarks to date are on **Qwen3.5** dense checkpoints (`0.8B / 2B / 4B / 9B / 27B`) across **NVIDIA CUDA** and **AMD ROCm 7.2**. Ready-to-run AMD Radeon Cloud notebook: [notebooks/amd_radeon_cloud_demo.ipynb](notebooks/amd_radeon_cloud_demo.ipynb).
 
 ---
 
