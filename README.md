@@ -157,6 +157,12 @@ This project is an **Auto Research** project. The main contributors are:
 
 ---
 
+## Acknowledgments
+
+Thanks to **AMD Developer Cloud** for providing free ROCm GPU compute used for our `9B` and `27B` scaling and memory-boundary benchmarks.
+
+---
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

@@ -135,6 +135,12 @@ python -m benchmarks.subspace_rank --model-dir /path/to/Qwen3.5-2B --bf16
 
 ---
 
+## 鸣谢
+
+感谢 **AMD Developer Cloud** 提供的免费 ROCm GPU 算力，支持完成了本项目的 `9B` 与 `27B` 容量缩放及显存边界基准测试。
+
+---
+
 ## 开源协议
 
 MIT License，详见 [LICENSE](LICENSE)。
